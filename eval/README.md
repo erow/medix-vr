@@ -16,7 +16,10 @@ conda activate medixr1_eval
 ```bash
 pip install uv
 uv pip install -r requirements.txt
+uv pip install vllm==0.16.0
 ```
+
+> **Note:** Pinning `vllm==0.16.0` is recommended for reproducibility. Latest versions should also work.
 
 ### 3. Configure credentials (MIMIC-CXR only)
 
@@ -159,6 +162,8 @@ git clone https://github.com/alibaba-damo-academy/MedEvalKit.git
 
 ### Step 2: Create a separate environment and install dependencies
 
+> **Note:** Before installing, comment out `av` and `flash_attn` in `MedEvalKit/requirements.txt` (they should already be commented out). These packages conflict with the vLLM installation and are not needed.
+
 ```bash
 conda create -n medevalkit python=3.11 -y
 conda activate medevalkit
@@ -170,10 +175,10 @@ cd ..
 
 ### Step 3: Update vllm
 
-Update vllm to the latest version to ensure support for newer models:
+Update vllm to ensure support for newer models. Using version `0.16.0` is recommended for reproducibility, though latest versions should also work:
 
 ```bash
-uv pip install -U vllm
+uv pip install vllm==0.16.0
 ```
 
 ### Step 4: Copy the Qwen3-VL model config
