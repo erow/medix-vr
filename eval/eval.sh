@@ -22,7 +22,7 @@ MODEL="MBZUAI/MediX-R1-8B"
 # Run evaluation
 python eval.py \
     --model "$MODEL" \
-    --tasks mmlu_anatomy \
+    --tasks all \
     --num_workers 128 \
     --generate true \
     --evaluate true \
