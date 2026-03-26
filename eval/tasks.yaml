@@ -92,13 +92,13 @@ llm:
       - no
       - maybe
 
-  mimic_cxr_report_summarization:
-    path: sahalshajim/medix-eval-sets
-    name: mimic_cxr
-    split: test
-    question_column:
-    answer_column: summary
-    choices_column: []
+  # mimic_cxr_report_summarization:
+  #   path: sahalshajim/medix-eval-sets
+  #   name: mimic_cxr
+  #   split: test
+  #   question_column:
+  #   answer_column: summary
+  #   choices_column: []
 
 # MEDICAL VLM DATASETS
 vlm:
@@ -139,10 +139,10 @@ vlm:
     answer_column: answer
     choices_column: []
 
-  mimic_cxr_report_generation:
-    path: sahalshajim/medix-eval-sets
-    name: mimic_cxr
-    split: test
-    question_column:
-    answer_column: report
-    choices_column: []
+  # mimic_cxr_report_generation:
+  #   path: sahalshajim/medix-eval-sets
+  #   name: mimic_cxr
+  #   split: test
+  #   question_column:
+  #   answer_column: report
+  #   choices_column: []

@@ -28,5 +28,4 @@ python3 -m verl.trainer.main \
     trainer.experiment_name=medix-r1_8b_dapo \
     trainer.total_epochs=2 \
     trainer.val_generations_to_log=15 \
-    trainer.save_checkpoint_path=./checkpoints/medix-r1_8b_dapo \
-    trainer.n_gpus_per_node=8
+    trainer.save_checkpoint_path=./checkpoints/medix-r1_8b_dapo

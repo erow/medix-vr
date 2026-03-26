@@ -21,23 +21,19 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from einops import rearrange
 from ray.experimental.tqdm_ray import tqdm
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 from ...protocol import DataProto, batch_collate
 from ...trainer.core_algos import compute_value_loss
+from ...utils.bert_padding import index_first_axis, pad_input, unpad_input
 from ...utils.py_functional import append_to_dict
 from ...utils.seqlen_balancing import prepare_dynamic_batch, restore_dynamic_batch
 from ...utils.ulysses import gather_outputs_and_unpad, ulysses_pad_and_slice_inputs
 from .base import BasePPOCritic
 from .config import CriticConfig
-
-
-try:
-    from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
-except ImportError:
-    pass
 
 
 __all__ = ["DataParallelPPOCritic"]
@@ -58,8 +54,8 @@ class DataParallelPPOCritic(BasePPOCritic):
         position_ids = micro_batch["position_ids"]
         responses = micro_batch["responses"]
         response_length = responses.size(-1)
-        if position_ids.dim() == 3:  # qwen2vl mrope
-            position_ids = position_ids.transpose(0, 1)  # (bsz, 4, seqlen) -> (4, bsz, seqlen)
+        if position_ids.dim() == 3:  # qwen2/3(-vl) mrope (3 or 4 position channels)
+            position_ids = position_ids.transpose(0, 1)  # (bsz, c, seqlen) -> (c, bsz, seqlen)
 
         if "multi_modal_inputs" in micro_batch:
             multi_modal_inputs = batch_collate(micro_batch["multi_modal_inputs"])

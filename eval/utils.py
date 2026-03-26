@@ -69,6 +69,7 @@ def load_dataset_with_params(params, dataset_name):
             if os.listdir(mimic_dir) == [] or len(os.listdir(mimic_dir)) < 100:
                 image_path = sample.get("image")
                 cmd = f"wget -nd -r -N -c -np -P {mimic_dir} --user {os.getenv('PHYSIONET_UNAME','')} --password {os.getenv('PHYSIONET_PWD','')} {image_path}"
+                print(cmd)
                 os.system(cmd)
                 image_path = image_path.split("/")[-1]
                 image_path = os.path.join(mimic_dir, image_path)

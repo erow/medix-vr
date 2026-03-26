@@ -14,6 +14,7 @@
 
 import os
 from contextlib import contextmanager
+from dataclasses import fields
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -22,6 +23,7 @@ import torch.distributed
 from tensordict import TensorDict
 from transformers import PreTrainedTokenizer, ProcessorMixin
 from vllm import LLM, RequestOutput, SamplingParams
+from vllm.engine.arg_utils import EngineArgs
 
 from ...protocol import DataProto
 from ...utils import torch_functional as VF
@@ -99,8 +101,12 @@ class vLLMRollout(BaseRollout):
 
         engine_kwargs = {}
         if processor is not None:  # only VLMs have processor
-            engine_kwargs["disable_mm_preprocessor_cache"] = True
-            if config.limit_images:
+            engine_arg_names = {f.name for f in fields(EngineArgs)}
+            if "disable_mm_preprocessor_cache" in engine_arg_names:
+                engine_kwargs["disable_mm_preprocessor_cache"] = True
+            elif "mm_processor_cache_gb" in engine_arg_names:
+                engine_kwargs["mm_processor_cache_gb"] = 0
+            if config.limit_images and "limit_mm_per_prompt" in engine_arg_names:
                 engine_kwargs["limit_mm_per_prompt"] = {"image": config.limit_images}
 
         self.inference_engine = LLM(
@@ -147,13 +153,22 @@ class vLLMRollout(BaseRollout):
             for key, value in kwargs.items():
                 if hasattr(self.sampling_params, key):
                     old_value = getattr(self.sampling_params, key)
+                    try:
+                        setattr(self.sampling_params, key, value)
+                    except AttributeError:
+                        # read-only properties (e.g. eos_token_id in vllm >= 0.18)
+                        if key == "eos_token_id":
+                            setattr(self.sampling_params, '_eos_token_id', value)
+                    
                     old_sampling_params_args[key] = old_value
-                    setattr(self.sampling_params, key, value)
 
         yield
         # roll back to previous sampling params
         for key, value in old_sampling_params_args.items():
-            setattr(self.sampling_params, key, value)
+            if key == "eos_token_id":
+                setattr(self.sampling_params, '_eos_token_id', value)
+            else:
+                setattr(self.sampling_params, key, value)
 
     @torch.no_grad()
     def generate_sequences(self, prompts: DataProto) -> DataProto:
@@ -209,7 +224,7 @@ class vLLMRollout(BaseRollout):
         response_length = response_ids.size(1)
         delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device)
         delta_position_id = delta_position_id.view(1, -1).expand(batch_size, -1)
-        if position_ids.ndim == 3:  # qwen2vl mrope: (batch_size, 4, seq_length)
+        if position_ids.ndim == 3:  # qwen2/3(-vl) mrope: (batch_size, c, seq_length), c in {3, 4}
             delta_position_id = delta_position_id.view(batch_size, 1, -1).expand(batch_size, position_ids.size(1), -1)
 
         # prompt: left pad + response: right pad

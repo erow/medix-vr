@@ -27,6 +27,8 @@ SUPPORTED_MODEL_TYPE = (
     "qwen2_moe",
     "qwen3",
     "qwen3_moe",
+    "qwen3_5",
+    "qwen3_5_text",
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",

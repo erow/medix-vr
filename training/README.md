@@ -49,7 +49,38 @@ apptainer shell --nv --cleanenv --bind /mnt/your_dir:/mnt/your_dir easyr1.sif
 git clone https://github.com/mbzuai-oryx/MediX-R1.git
 cd MediX-R1/training
 pip install -e .
+# flash-attn's build imports torch; pip's default isolated build env hides it — install explicitly:
+# You need the CUDA toolkit (nvcc) and CUDA_HOME; see note below.
+MAX_JOBS=20 pip install "flash-attn>=2.4.3" --no-build-isolation
 ```
+
+**`CUDA_HOME` (required to compile flash-attn):** If you see `OSError: CUDA_HOME environment variable is not set`, load your site’s CUDA module and export the toolkit root before `pip install flash-attn`, for example:
+
+```bash
+# HPC: use your center’s module name/version (must match your PyTorch/CUDA stack when possible).
+module load cuda/12.6   # or: module load cudatoolkit/12.6
+export CUDA_HOME="${CUDA_HOME:-${CUDA_PATH:-$(dirname "$(dirname "$(command -v nvcc)")")}}"
+command -v nvcc >/dev/null && echo "CUDA_HOME=$CUDA_HOME" || echo "nvcc not found — load a CUDA toolkit module"
+```
+
+If `nvcc` is never on `PATH`, install or module-load a **full CUDA toolkit**, not only the GPU driver.
+
+**Host C++ compiler (GCC ≥ 9):** If the build fails with `#error "You're trying to build PyTorch with a too old version of GCC. We need GCC 9 or later."`, `nvcc` is picking a **too-old g++** (common with Conda’s `compiler_compat` wrappers or a default system GCC on HPC). Before `pip install flash-attn`:
+
+```bash
+# Prefer a modern GCC from your site, then point nvcc at it:
+module avail gcc
+module load gcc-native/12.3   # or gcc/13 — use whatever your center documents
+g++ --version        # should be 9 or newer
+
+export CC="$(command -v gcc)"
+export CXX="$(command -v g++)"
+export CUDAHOSTCXX="$CXX"   # tells nvcc which host compiler to use
+```
+
+If you still see the same error, check that `c++` / `g++` on `PATH` is that module (not an old `/usr/bin/g++`). An **`HTTP Error 404`** near the end of the log is often a **secondary** message after `ninja` already failed; fix the compiler first.
+
+On **aarch64** (Grace/ARM) clusters, you often **build flash-attn from source** because manylinux wheels target x86_64; the NVIDIA HPC SDK `nvcc` must still use a **supported host GCC** (9+) via `CUDAHOSTCXX` as above. If you see `Could not open input file ... tmpxft_...`, try a local temp dir: `export TMPDIR="$(pwd)/.tmp_flash_attn_build" && mkdir -p "$TMPDIR"`.
 
 ### Software Requirements
 

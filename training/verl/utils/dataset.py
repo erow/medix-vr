@@ -143,6 +143,16 @@ class RLHFDataset(Dataset):
             with open(format_prompt, encoding="utf-8") as f:
                 self.format_prompt = f.read()
 
+        self._hf_model_type: Optional[str] = None
+        tok_path = getattr(self.tokenizer, "name_or_path", None)
+        if tok_path:
+            try:
+                from transformers import AutoConfig
+
+                self._hf_model_type = AutoConfig.from_pretrained(tok_path, trust_remote_code=True).model_type
+            except Exception:
+                pass
+
         if filter_overlong_prompts:
             self.dataset = self.dataset.filter(
                 self._filter_overlong_prompts,
@@ -240,22 +250,37 @@ class RLHFDataset(Dataset):
             attention_mask = model_inputs.pop("attention_mask")[0]
 
         if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
-            # qwen-vl mrope
-            if "Qwen3VLProcessor" in self.processor.__class__.__name__:
-                from ..models.transformers.qwen3_vl import get_rope_index
-            else:
-                from ..models.transformers.qwen2_vl import get_rope_index
+            # Qwen3.5 VL: three M-RoPE channels (see Qwen3_5TextModel in HuggingFace transformers).
+            mm_token_type_ids = model_inputs.get("mm_token_type_ids")
+            if self._hf_model_type == "qwen3_5" and mm_token_type_ids is not None:
+                from ..models.transformers.qwen3_5 import get_rope_index as qwen3_5_get_rope_index
 
-            vision_position_ids = get_rope_index(
-                self.processor,
-                input_ids=input_ids,
-                image_grid_thw=model_inputs.get("image_grid_thw", None),
-                video_grid_thw=model_inputs.get("video_grid_thw", None),
-                second_per_grid_ts=model_inputs.get("second_per_grid_ts", None),
-                attention_mask=attention_mask,
-            )  # (3, seq_length)
-            text_position_ids = torch.arange(len(input_ids)).unsqueeze(0)  # (1, seq_length)
-            position_ids = torch.cat((text_position_ids, vision_position_ids), dim=0)  # (4, seq_length)
+                mm_vec = mm_token_type_ids[0] if mm_token_type_ids.dim() == 2 else mm_token_type_ids
+                position_ids = qwen3_5_get_rope_index(
+                    self.processor,
+                    input_ids=input_ids,
+                    mm_token_type_ids=mm_vec,
+                    image_grid_thw=model_inputs.get("image_grid_thw", None),
+                    video_grid_thw=model_inputs.get("video_grid_thw", None),
+                    attention_mask=attention_mask,
+                )
+            else:
+                # Qwen2/3-VL: separate text row + three vision channels -> (4, seq_length)
+                if "Qwen3VLProcessor" in self.processor.__class__.__name__:
+                    from ..models.transformers.qwen3_vl import get_rope_index
+                else:
+                    from ..models.transformers.qwen2_vl import get_rope_index
+
+                vision_position_ids = get_rope_index(
+                    self.processor,
+                    input_ids=input_ids,
+                    image_grid_thw=model_inputs.get("image_grid_thw", None),
+                    video_grid_thw=model_inputs.get("video_grid_thw", None),
+                    second_per_grid_ts=model_inputs.get("second_per_grid_ts", None),
+                    attention_mask=attention_mask,
+                )  # (3, seq_length)
+                text_position_ids = torch.arange(len(input_ids)).unsqueeze(0)  # (1, seq_length)
+                position_ids = torch.cat((text_position_ids, vision_position_ids), dim=0)  # (4, seq_length)
         else:
             position_ids = torch.clip(attention_mask.cumsum(dim=0) - 1, min=0, max=None)  # (seq_length,)
 

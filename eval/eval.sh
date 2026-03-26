@@ -1,3 +1,4 @@
+#!/bin/bash
 source .env # load physionet credentials from .env file
 export PHYSIONET_UNAME
 export PHYSIONET_PWD

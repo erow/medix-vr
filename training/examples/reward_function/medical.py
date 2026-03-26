@@ -1,6 +1,9 @@
+import json
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
+from openai import OpenAI
 from sentence_transformers import SentenceTransformer, util
 
 embed_model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", trust_remote_code=True)
@@ -36,29 +39,56 @@ Ground Truth:{ground_truth}
 """
 
 
-def chat_with_vllm(prompt, model="Qwen/Qwen3-4B-Instruct-2507", url="http://localhost:8085/v1/chat/completions"):
-    """Send a prompt to a vLLM server and return the response text."""
-    headers = {"Content-Type": "application/json"}
-    data = {
-        "model": model,
-        "messages": [
-            {"role": "user", "content": prompt}
-        ],
+_judge_client: OpenAI | None = None
+
+
+def _openai_judge_client() -> OpenAI:
+    """Lazy client for any OpenAI-compatible server (vLLM, LiteLLM, OpenAI, etc.)."""
+    global _judge_client
+    if _judge_client is None:
+        base_url = (
+            os.getenv("MEDICAL_REWARD_OPENAI_BASE_URL")
+            or os.getenv("OPENAI_BASE_URL", "https://qianfan.baidubce.com/v2/coding")
+        ).rstrip("/")
+        api_key = os.getenv("MEDICAL_REWARD_OPENAI_API_KEY") or os.getenv(
+            "OPENAI_API_KEY", "EMPTY"
+        )
+        _judge_client = OpenAI(base_url=base_url, api_key=api_key)
+    return _judge_client
+
+
+def chat_with_openai(
+    prompt: str,
+    model: str | None = None,
+) -> str:
+    """Send a prompt via the OpenAI Chat Completions API (OpenAPI-compatible servers)."""
+    resolved_model = model or os.getenv(
+        "MEDICAL_REWARD_JUDGE_MODEL", "glm-5"
+    )
+    client = _openai_judge_client()
+    extra = os.getenv("MEDICAL_REWARD_OPENAI_EXTRA_BODY")
+    kwargs: dict = {
+        "model": resolved_model,
+        "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 4,
         "temperature": 0.0,
-        "chat_template_kwargs": {"enable_thinking": False},
         "top_p": 1.0,
     }
-    response = requests.post(url, headers=headers, json=data)
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
+    if extra is None:
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    elif extra.strip().lower() not in ("", "none", "{}"):
+        kwargs["extra_body"] = json.loads(extra)
+
+    completion = client.chat.completions.create(**kwargs)
+    msg = completion.choices[0].message
+    return (msg.content or "").strip()
 
 
 def llm_answer_match(predict: str, ground_truth: str) -> float:
     """Use vLLM chat API to ask yes/no if answers match."""
     prompt = create_prompt(predict, ground_truth)
     try:
-        reply = chat_with_vllm(prompt)
+        reply = chat_with_openai(prompt)
         return 1.0 if "YES" in reply.strip().upper() else 0.0
     except Exception as e:
         print(f"LLM API error: {e}")
@@ -130,34 +160,112 @@ def modality_reward(predict: str, ground_truth: str) -> float:
     return 1.0 if predict_modality.upper() == ground_truth_modality.upper() else 0.0
 
 
+def _batched_embedding_scores(
+    pairs: list[tuple[str, str]],
+    threshold: float = 0.8,
+) -> list[float]:
+    """Cosine similarity scores for (given, gt) pairs in one encoder pass."""
+    if not pairs:
+        return []
+    texts: list[str] = []
+    for a, b in pairs:
+        texts.append(a)
+        texts.append(b)
+    batch_size = int(os.getenv("MEDICAL_REWARD_EMBED_BATCH_SIZE", "64"))
+    embeddings = embed_model.encode(
+        texts,
+        batch_size=batch_size,
+        convert_to_tensor=True,
+        show_progress_bar=False,
+    )
+    out: list[float] = []
+    for i in range(len(pairs)):
+        sim = util.pytorch_cos_sim(embeddings[2 * i], embeddings[2 * i + 1]).item()
+        out.append(float(sim >= threshold))
+    return out
+
+
 def compute_score(reward_inputs: list[dict[str, str]], format_weight: float = 0.1) -> list[dict[str, float]]:
     if not isinstance(reward_inputs, list):
         raise ValueError("Please use `reward_type=batch` for math reward function.")
 
     content_weight = 1 - format_weight
+    n = len(reward_inputs)
+    predicts = [
+        re.sub(r"\s*(<|>|/)\s*", r"\1", ri["response"]) for ri in reward_inputs
+    ]
+    ground_truths = [ri["ground_truth"] for ri in reward_inputs]
+
+    format_scores = [format_reward(p) for p in predicts]
+    modality_scores = [
+        modality_reward(p, gt) for p, gt in zip(predicts, ground_truths)
+    ]
+
+    # Per-sample extraction and routing (cheap CPU work first)
+    accuracy_llm: list[float] = [0.0] * n
+    accuracy_embed: list[float] = [0.0] * n
+    llm_jobs: list[tuple[int, str, str]] = []
+    embed_pairs: list[tuple[int, str, str]] = []
+
+    for i in range(n):
+        try:
+            given_answer, gt_str = _extract_answer(predicts[i], ground_truths[i])
+        except Exception:
+            continue
+
+        if _is_invalid_answer(given_answer):
+            continue
+
+        if given_answer == gt_str:
+            accuracy_llm[i] = 1.0
+            accuracy_embed[i] = 1.0
+            continue
+
+        llm_jobs.append((i, given_answer, gt_str))
+        embed_pairs.append((i, given_answer, gt_str))
+
+    # Batched embedding for all non-exact-match, valid pairs
+    if embed_pairs:
+        pair_texts = [(a, b) for _, a, b in embed_pairs]
+        embed_out = _batched_embedding_scores(pair_texts)
+        for j, (idx, _, _) in enumerate(embed_pairs):
+            accuracy_embed[idx] = embed_out[j]
+
+    # Parallel LLM judge calls (HTTP-bound; default caps vLLM overload)
+    max_workers = max(1, int(os.getenv("MEDICAL_REWARD_LLM_WORKERS", "32")))
+    if llm_jobs:
+
+        def _run_llm(job: tuple[int, str, str]) -> tuple[int, float]:
+            idx, given_a, gt_s = job
+            try:
+                return idx, llm_answer_match(given_a, gt_s)
+            except Exception:
+                return idx, 0.0
+
+        if len(llm_jobs) == 1:
+            idx, v = _run_llm(llm_jobs[0])
+            accuracy_llm[idx] = v
+        else:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(llm_jobs))) as pool:
+                futures = [pool.submit(_run_llm, job) for job in llm_jobs]
+                for fut in as_completed(futures):
+                    idx, val = fut.result()
+                    accuracy_llm[idx] = val
+
     scores = []
-    for reward_input in reward_inputs:
-        predict = re.sub(r"\s*(<|>|/)\s*", r"\1", reward_input["response"])
-        ground_truth = reward_input["ground_truth"]
-
-        format_score = format_reward(predict)
-        accuracy_score_llm = accuracy_reward_llm(predict, ground_truth)
-        accuracy_score_embed = accuracy_reward_embed(predict, ground_truth)
-        modality_score = modality_reward(predict, ground_truth)
-
+    for i in range(n):
         overall = (
-            content_weight * ACCURACY_LLM_WEIGHT * accuracy_score_llm
-            + content_weight * ACCURACY_EMBED_WEIGHT * accuracy_score_embed
-            + content_weight * MODALITY_WEIGHT * modality_score
-            + format_weight * format_score
+            content_weight * ACCURACY_LLM_WEIGHT * accuracy_llm[i]
+            + content_weight * ACCURACY_EMBED_WEIGHT * accuracy_embed[i]
+            + content_weight * MODALITY_WEIGHT * modality_scores[i]
+            + format_weight * format_scores[i]
         )
-
         scores.append({
             "overall": overall,
-            "format": format_score,
-            "accuracy_llm": accuracy_score_llm,
-            "accuracy_embed": accuracy_score_embed,
-            "modality": modality_score,
+            "format": format_scores[i],
+            "accuracy_llm": accuracy_llm[i],
+            "accuracy_embed": accuracy_embed[i],
+            "modality": modality_scores[i],
         })
 
     return scores
