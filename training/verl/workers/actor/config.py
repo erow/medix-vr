@@ -28,6 +28,7 @@ class ModelConfig:
     enable_gradient_checkpointing: bool = True
     trust_remote_code: bool = True
     freeze_vision_tower: bool = False
+    use_liger: bool = False
 
     def post_init(self):
         if self.tokenizer_path is None:
@@ -65,6 +66,7 @@ class FSDPConfig:
     mp_param_dtype: str = "bf16"
     mp_reduce_dtype: str = "fp32"
     mp_buffer_dtype: str = "fp32"
+    forward_prefetch: bool = False
 
 
 @dataclass

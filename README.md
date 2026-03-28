@@ -79,6 +79,10 @@ pip install -e .
 bash vllm_serve.sh       # Step 1: Start the reward server
 bash run_train.sh        # Step 2: Launch RL training
 bash merge_model.sh      # Step 3: Merge FSDP checkpoints
+
+eval $(bash vllm_helper/vllm_launch Qwen/Qwen3-4B-Instruct-2507|tail -2) # get the base url of the vllm server
+sbatch training/launch_medix_slurm.sh
+bash merge_model.sh
 ```
 
 Training data: [MBZUAI/medix-rl-data](https://huggingface.co/datasets/MBZUAI/medix-rl-data) (~51K train, ~2.5K test samples)

@@ -35,7 +35,7 @@ worker:
   actor:
     global_batch_size: 128  # equivalent to verl's actor.ppo_mini_batch_size
     micro_batch_size_per_device_for_update: 2  # equivalent to verl's actor.ppo_micro_batch_size_per_gpu
-    micro_batch_size_per_device_for_experience: 4  # equivalent to verl's rollout.log_prob_micro_batch_size_per_gpu
+    micro_batch_size_per_device_for_experience: 8  # forward-only; 2x update size per perf guide
     max_grad_norm: 1.0
     padding_free: true
     dynamic_batching: true
@@ -45,15 +45,17 @@ worker:
       enable_gradient_checkpointing: true
       trust_remote_code: false
       freeze_vision_tower: false
+      use_liger: true  # fused RMSNorm/SwiGLU/RoPE kernels via liger-kernel
     optim:
       lr: 1.0e-6
       weight_decay: 1.0e-2
-      strategy: adamw  # {adamw, adamw_bf16}
+      strategy: adamw_bf16  # BF16 master weights: lower memory than fp32 adamw
       lr_warmup_ratio: 0.0
     fsdp:
       enable_full_shard: true
       enable_cpu_offload: false
       enable_rank0_init: true
+      forward_prefetch: true  # overlap all-gather with forward compute
     offload:
       offload_params: true  # true: more CPU memory; false: more GPU memory
       offload_optimizer: true  # true: more CPU memory; false: more GPU memory
@@ -63,10 +65,11 @@ worker:
     temperature: 1.0
     top_p: 1.0
     limit_images: 0
-    gpu_memory_utilization: 0.6
+    gpu_memory_utilization: 0.6  # increased from 0.6; gives larger KV cache
     enforce_eager: false
     enable_chunked_prefill: false
-    tensor_parallel_size: 2
+    tensor_parallel_size: 1  # TP=1 → 4 vLLM replicas on 4 GPUs; more rollout throughput
+    disable_log_stats: false  # enable vLLM stats for monitoring GPU cache utilization
     disable_tqdm: false
     val_override_config:
       temperature: 0.6

@@ -13,7 +13,8 @@
 # limitations under the License.
 
 import json
-
+import os
+import weave
 import ray
 from omegaconf import OmegaConf
 
@@ -112,7 +113,13 @@ def main():
                 "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
             }
         }
-        ray.init(runtime_env=runtime_env)
+        # Multi-node Slurm: launch script sets RAY_ADDRESS (head GCS ip:port), consistent with
+        # https://docs.isambard.ac.uk/user-documentation/tutorials/distributed-inference/
+        ray_address = os.environ.get("RAY_ADDRESS")
+        if ray_address:
+            ray.init(address=ray_address, runtime_env=runtime_env)
+        else:
+            ray.init(runtime_env=runtime_env)
 
     runner = Runner.remote()
     ray.get(runner.run.remote(ppo_config))

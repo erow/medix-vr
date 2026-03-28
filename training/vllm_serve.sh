@@ -1,11 +1,19 @@
 #!/bin/bash
+#SBATCH --job-name=medix-rl
+#SBATCH --output=slurm/%x.%j.out
+#SBATCH --error=slurm/%x.%j.err
+#SBATCH --nodes=1
+#SBATCH --gres=gpu:4
+#SBATCH --time=24:00:00
+#SBATCH --exclusive
+
 # vllm_serve.sh - Start a vLLM OpenAI-compatible inference server
 #
 # Serves a model using vLLM with tensor parallelism across multiple GPUs,
 # exposing an OpenAI-compatible API (chat completions, completions, etc.).
 #
 # Usage:
-#   bash vllm_serve.sh
+#   bash vllm_serve.sh [1]
 #
 # By default vLLM runs in the background (nohup). Logs go to VLLM_LOG; PID to VLLM_PID_FILE.
 # Run in the foreground for debugging: FOREGROUND=1 bash vllm_serve.sh
@@ -112,6 +120,7 @@ if [ "${FOREGROUND:-0}" = "1" ]; then
     "${VLLM_CMD[@]}"
 else
     touch "$VLLM_LOG"
+
     nohup "${VLLM_CMD[@]}" >>"$VLLM_LOG" 2>&1 &
     vllm_pid=$!
     echo "$vllm_pid" >"$VLLM_PID_FILE"

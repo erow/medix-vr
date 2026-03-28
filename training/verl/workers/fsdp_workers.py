@@ -229,6 +229,14 @@ class FSDPWorker(Worker):
         if model_config.enable_gradient_checkpointing:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+        if model_config.use_liger:
+            try:
+                from liger_kernel.transformers import _apply_liger_kernel_to_instance
+                _apply_liger_kernel_to_instance(model=model)
+                self.print_rank0("LigerKernel fused kernels applied.")
+            except Exception as e:
+                self.print_rank0(f"LigerKernel unavailable, skipping: {e}")
+
         if role == "ref":
             model.requires_grad_(False)
 
@@ -287,7 +295,7 @@ class FSDPWorker(Worker):
             param_init_fn=param_init_fn,
             device_id=torch.cuda.current_device(),
             sync_module_states=sync_module_states,
-            forward_prefetch=False,
+            forward_prefetch=fsdp_config.forward_prefetch,
             use_orig_params=fsdp_config.use_orig_params,
             device_mesh=self.device_mesh,
         )
