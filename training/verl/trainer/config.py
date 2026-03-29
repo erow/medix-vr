@@ -92,6 +92,8 @@ class AlgorithmConfig:
     """filter out low reward samples if online filtering"""
     filter_high: float = 0.99
     """filter out high reward samples if online filtering"""
+    cf_rollout: bool = False
+    """run a counterfactual rollout with corrupted images for Medix-VR"""
 
 
 @dataclass

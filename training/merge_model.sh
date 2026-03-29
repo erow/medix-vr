@@ -17,4 +17,4 @@
 # To also upload to HuggingFace Hub, add --hf_upload_path:
 #   python3 scripts/model_merger.py --local_dir <path> --hf_upload_path <user/repo>
 
-python3 scripts/model_merger.py --local_dir "path/to/model/actor"
+python3 scripts/model_merger.py --local_dir $1

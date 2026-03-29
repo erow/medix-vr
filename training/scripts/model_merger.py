@@ -62,6 +62,7 @@ if __name__ == "__main__":
     # copy rank zero to find the shape of (dp, fsdp)
     rank = 0
     world_size = 0
+    print(f"Listing files in {local_dir}")
     for filename in os.listdir(local_dir):
         match = re.match(r"model_world_size_(\d+)_rank_0\.pt", filename)
         if match:

@@ -3,21 +3,75 @@
 #SBATCH --output=slurm/%x.%j.out
 #SBATCH --error=slurm/%x.%j.err
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:4
+#SBATCH --gpus=4
 #SBATCH --time=24:00:00
-#SBATCH --exclusive
 
+
+usage() {
+  cat <<EOF
+---------------------------------------------------------------------------
+Configure via environment (defaults match the former per-model example scripts).
+
+  MODEL_PATH       Hugging Face id or local path (required for real runs).
+  REWARD_FUNCTION  "medical" | "medical.py" | "medical_vr" | "medical_vr.py" |
+                    "medix_vr" | "medix_vr.py"
+  OBJECTIVE        "GRPO" | "DAPO" (case-insensitive)
+
+Optional:
+  EXPERIMENT_NAME           Override run / checkpoint folder name.
+  N_GPUS_PER_NODE           Default: 4 (set to match #SBATCH --gres).
+  VAL_FREQ                  Validation every N training steps (default: 50). The repo
+                            config defaults to 5, which re-validates the full test set
+                            often and can idle GPUs for minutes each time.
+  EXTRA_VERL_ARGS           space-separated extra overrides, e.g.:
+                            'worker.rollout.tensor_parallel_size=4 worker.actor.fsdp.torch_dtype=bf16'
+                            For Qwen2.5-VL-7B-style GRPO (GSPO), add:
+                            'worker.actor.loss_type=gspo_token worker.actor.loss_avg_mode=seq worker.actor.clip_ratio_low=3e-4 worker.actor.clip_ratio_high=4e-4'
+
+  Multi-node Ray (Slurm): set #SBATCH --nodes=N (N>1) and match GPUs per node. The script
+  starts a Ray cluster (head + workers) like the Isambard distributed inference tutorial,
+  then runs the VERL driver with RAY_ADDRESS set. Optional: RAY_PORT (default 6379), and on
+  Isambard-AI export LOAD_BRICS_NCCL=1 to module load brics/nccl before ray start.
+
+Submit examples:
+  sbatch --export=ALL,MODEL_PATH=Qwen/Qwen3-VL-8B-Instruct,REWARD_FUNCTION=medical,OBJECTIVE=DAPO \
+      training/launch_medix_slurm.sh
+
+  # multi-node training
+  export MODEL_PATH=... REWARD_FUNCTION=medical_vr OBJECTIVE=GRPO
+  sbatch -n 2 -N 2 training/launch_medix_slurm.sh
+---------------------------------------------------------------------------
+
+EOF
+}
+if [[ "$1" == "help" || "$1" == "-h" ]]; then
+    usage
+    exit 0
+fi
+
+module purge
+module load brics/nccl brics/aws-ofi-nccl
 module load cuda/12.6
 module load gcc-native/12.3
-source /lus/lfs1aip2/projects/u6gd/runtime/miniforge3/bin/activate /lus/lfs1aip2/projects/u6gd/runtime/miniforge3/envs/medix-r1 
+source /lus/lfs1aip2/projects/u6gd/runtime/miniforge3/bin/activate medix-r1
 
+
+echo $PATH
 set -euo pipefail
 set -x
 
-export PYTHONUNBUFFERED=1
+export MEDICAL_REWARD_JUDGE_MODEL=${MEDICAL_REWARD_JUDGE_MODEL:-"Qwen/Qwen3-4B-Instruct-2507"}
 
-export MEDICAL_REWARD_OPENAI_BASE_URL=${MEDICAL_REWARD_OPENAI_BASE_URL:?" Medical reward openai base url is not set. default to http://localhost:8085/v1"}
-export MEDICAL_REWARD_JUDGE_MODEL=${MEDICAL_REWARD_JUDGE_MODEL:?" Medical reward judge model is not set. default to Qwen/Qwen3-4B-Instruct-2507"}
+BLOCKED=false
+if [[ -z "${MEDICAL_REWARD_OPENAI_BASE_URL:-}" ]]; then
+    echo "MEDICAL_REWARD_OPENAI_BASE_URL is not set. default to http://localhost:8085/v1"
+    export FOREGROUND=1 
+    srun --nodes=1 --ntasks=1  bash ./vllm_serve.sh $MEDICAL_REWARD_JUDGE_MODEL > ./vllm_serve.log 2>&1 &
+    export MEDICAL_REWARD_OPENAI_BASE_URL="http://localhost:8085/v1"
+    BLOCKED=true
+    env | grep SLURM
+    sleep 10
+fi
 
 # set distributed environment variables
 # export CUDA_VISIBLE_DEVICES=$SLURM_LOCALID
@@ -46,55 +100,7 @@ if [[ -n "${SLURM_NODELIST:-}" ]] && [[ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]]; th
     echo "Could not resolve IP for head node ${HEAD_NODE}; export HEAD_IP before sbatch or fix DNS/hsn0 naming." >&2
     exit 1
   fi
-  export RDZV_HOST="$HEAD_IP"
-  export MASTER_ADDR="$HEAD_IP"
-else
-  export RDZV_HOST=$(hostname)
-  export MASTER_ADDR=$RDZV_HOST
 fi
-export RDZV_PORT=29400
-export MASTER_PORT=$RDZV_PORT
-# So the 4 torch processes don't oversubscribe: each uses up to (cpus_per_task/4) threads
-export OMP_NUM_THREADS=$((${SLURM_CPUS_ON_NODE:-72} / ${SLURM_GPUS_PER_NODE}))
-
-usage() {
-  cat <<EOF
----------------------------------------------------------------------------
-Configure via environment (defaults match the former per-model example scripts).
-
-  MODEL_PATH       Hugging Face id or local path (required for real runs).
-  REWARD_FUNCTION  "medical" | "medical.py" | "medical_vr" | "medical_vr.py"
-  OBJECTIVE        "GRPO" | "DAPO" (case-insensitive)
-
-Optional:
-  EXPERIMENT_NAME           Override run / checkpoint folder name.
-  N_GPUS_PER_NODE           Default: 4 (set to match #SBATCH --gres).
-  VAL_FREQ                  Validation every N training steps (default: 50). The repo
-                            config defaults to 5, which re-validates the full test set
-                            often and can idle GPUs for minutes each time.
-  EXTRA_VERL_ARGS           space-separated extra overrides, e.g.:
-                            'worker.rollout.tensor_parallel_size=4 worker.actor.fsdp.torch_dtype=bf16'
-                            For Qwen2.5-VL-7B-style GRPO (GSPO), add:
-                            'worker.actor.loss_type=gspo_token worker.actor.loss_avg_mode=seq worker.actor.clip_ratio_low=3e-4 worker.actor.clip_ratio_high=4e-4'
-
-  Multi-node Ray (Slurm): set #SBATCH --nodes=N (N>1) and match GPUs per node. The script
-  starts a Ray cluster (head + workers) like the Isambard distributed inference tutorial,
-  then runs the VERL driver with RAY_ADDRESS set. Optional: RAY_PORT (default 6379), and on
-  Isambard-AI export LOAD_BRICS_NCCL=1 to module load brics/nccl before ray start.
-
-Submit examples:
-  sbatch --export=MODEL_PATH=Qwen/Qwen3-VL-8B-Instruct,REWARD_FUNCTION=medical,OBJECTIVE=DAPO \
-      training/launch_medix_slurm.sh
-
-  # multi-node training
-  export MODEL_PATH=... REWARD_FUNCTION=medical_vr OBJECTIVE=GRPO
-  sbatch -n 2 -N 2 training/launch_medix_slurm.sh
----------------------------------------------------------------------------
-
-EOF
-}
-
-usage
 
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen3-VL-8B-Instruct}"
 REWARD_FUNCTION="${REWARD_FUNCTION:-medical}"
@@ -154,6 +160,7 @@ echo "Format prompt:  ${FORMAT_PROMPT_PATH}"
 echo "Objective:      ${OBJECTIVE_U}"
 echo "Experiment:     ${EXPERIMENT_NAME}"
 echo "Checkpoints:    ${SAVE_CHECKPOINT_PATH}"
+
 
 COMMON_ARGS=(
   "config=examples/config.yaml"
@@ -244,13 +251,18 @@ start_ray_cluster_multinode() {
 # shellcheck disable=2206
 
 EXTRA_ARGS_ARRAY=( ${EXTRA_VERL_ARGS:-} )
+
 echo CURRENT WORKING DIRECTORY: $(pwd)
+
+ls -l /local/user
+echo $PATH
 
 if [[ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]]; then
     trap stop_ray_cluster EXIT
     start_ray_cluster_multinode
     # Driver connects to RAY_ADDRESS; Ray workers already hold GPUs on all nodes.
-    python3 -m verl.trainer.main "${COMMON_ARGS[@]}" "${ALGO_ARGS[@]}" "${EXTRA_ARGS_ARRAY[@]}"
+    srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}"  python -m verl.trainer.main "${COMMON_ARGS[@]}" "${ALGO_ARGS[@]}" "${EXTRA_ARGS_ARRAY[@]}"
 else
-    srun  python3 -m verl.trainer.main "${COMMON_ARGS[@]}" "${ALGO_ARGS[@]}" "${EXTRA_ARGS_ARRAY[@]}"
+    
+    srun --overlap --nodes=1 --ntasks=1 python -m verl.trainer.main "${COMMON_ARGS[@]}" "${ALGO_ARGS[@]}" "${EXTRA_ARGS_ARRAY[@]}"
 fi

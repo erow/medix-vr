@@ -78,19 +78,27 @@ class BatchFunctionRewardManagerMixin:
         reward_inputs = []
         response_ids = data.batch["responses"]
         response_length = torch.sum(data.batch["response_mask"], dim=-1)
+        has_mm = "multi_modal_data" in data.non_tensor_batch
+        has_uid = "uid" in data.non_tensor_batch
+        has_cf = "cf_response" in data.non_tensor_batch
         for i in range(len(data)):
             cur_response_length = int(response_length[i].item())  # avoid tensor indexing error
             valid_response_ids = response_ids[i][:cur_response_length]
             response_str = self.tokenizer.decode(
                 valid_response_ids, skip_special_tokens=self.config.skip_special_tokens
             )
-            reward_inputs.append(
-                {
-                    "response": response_str,
-                    "response_length": cur_response_length,
-                    "ground_truth": data.non_tensor_batch["ground_truth"][i],
-                }
-            )
+            reward_input = {
+                "response": response_str,
+                "response_length": cur_response_length,
+                "ground_truth": data.non_tensor_batch["ground_truth"][i],
+            }
+            if has_mm:
+                reward_input["multi_modal_data"] = data.non_tensor_batch["multi_modal_data"][i]
+            if has_uid:
+                reward_input["uid"] = data.non_tensor_batch["uid"][i]
+            if has_cf:
+                reward_input["cf_response"] = data.non_tensor_batch["cf_response"][i]
+            reward_inputs.append(reward_input)
 
         scores = self.reward_fn(reward_inputs)
         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)

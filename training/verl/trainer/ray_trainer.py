@@ -18,6 +18,7 @@ This trainer supports model-agonistic model initialization with huggingface.
 
 import json
 import os
+import sys
 import uuid
 from collections import defaultdict
 from copy import deepcopy
@@ -558,6 +559,126 @@ class RayPPOTrainer:
 
                 return batch[: self.config.data.rollout_batch_size * self.config.worker.rollout.n]
 
+    def _run_cf_rollout(self, batch: DataProto) -> None:
+        """Run counterfactual rollout: generate from corrupted images, store cf_response in batch."""
+        multi_modal_data = batch.non_tensor_batch.get("multi_modal_data")
+        if multi_modal_data is None:
+            return
+
+        try:
+            sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "examples"))
+            from tools.crop_tool import corrupt_image, parse_regions
+            from ..utils.dataset import process_image
+        except ImportError:
+            print("Warning: crop_tool not found, skipping CF rollout.")
+            return
+
+        batch_size = len(batch)
+        response_ids = batch.batch["responses"]
+        response_mask = batch.batch["response_mask"]
+        response_lengths = torch.sum(response_mask, dim=-1)
+        prompts = batch.batch["prompts"]
+
+        uids = batch.non_tensor_batch["uid"]
+        uid_to_first_idx: dict[str, int] = {}
+        for idx, uid in enumerate(uids):
+            if uid not in uid_to_first_idx:
+                uid_to_first_idx[uid] = idx
+
+        uid_to_boxes: dict[str, list | None] = {}
+        for uid, idx in uid_to_first_idx.items():
+            resp_len = int(response_lengths[idx].item())
+            resp_text = self.tokenizer.decode(response_ids[idx][:resp_len], skip_special_tokens=True)
+            uid_to_boxes[uid] = parse_regions(resp_text)
+
+        valid_uids = [uid for uid, boxes in uid_to_boxes.items() if boxes is not None]
+        if not valid_uids:
+            batch.non_tensor_batch["cf_response"] = np.array([""] * batch_size, dtype=object)
+            return
+
+        cf_uids_in_batch: list[str] = []
+        cf_prompt_ids_list: list[list[int]] = []
+        cf_mm_data_list: list[dict] = []
+        for uid in valid_uids:
+            idx = uid_to_first_idx[uid]
+            mm = multi_modal_data[idx]
+            if "images" not in mm or len(mm["images"]) == 0:
+                continue
+
+            original_img = process_image(mm["images"][0], None, None)
+            corrupted = corrupt_image(original_img, uid_to_boxes[uid])
+
+            prompt_tensor = prompts[idx]
+            non_pad = prompt_tensor[prompt_tensor != self.tokenizer.pad_token_id].tolist()
+
+            cf_uids_in_batch.append(uid)
+            cf_prompt_ids_list.append(non_pad)
+            cf_mm_data_list.append({"images": [corrupted]})
+
+        if not cf_uids_in_batch:
+            batch.non_tensor_batch["cf_response"] = np.array([""] * batch_size, dtype=object)
+            return
+
+        n_cf = len(cf_uids_in_batch)
+        max_prompt_len = prompts.size(1)
+        cf_input_ids = torch.full((n_cf, max_prompt_len), self.tokenizer.pad_token_id, dtype=prompts.dtype)
+        cf_attention_mask = torch.zeros_like(cf_input_ids)
+
+        for i, raw_ids in enumerate(cf_prompt_ids_list):
+            seq_len = min(len(raw_ids), max_prompt_len)
+            cf_input_ids[i, -seq_len:] = torch.tensor(raw_ids[-seq_len:], dtype=prompts.dtype)
+            cf_attention_mask[i, -seq_len:] = 1
+
+        cf_position_ids = torch.clip(cf_attention_mask.cumsum(dim=-1) - 1, min=0)
+
+        src_pos = batch.batch["position_ids"]
+        if src_pos.ndim == 3:
+            cf_position_ids = cf_position_ids.unsqueeze(1).expand(-1, src_pos.size(1), -1)
+
+        from tensordict import TensorDict
+        cf_gen_batch = DataProto(
+            batch=TensorDict({
+                "input_ids": cf_input_ids,
+                "attention_mask": cf_attention_mask,
+                "position_ids": cf_position_ids,
+            }, batch_size=n_cf),
+            non_tensor_batch={
+                "raw_prompt_ids": np.array(cf_prompt_ids_list, dtype=object),
+                "multi_modal_data": np.array(cf_mm_data_list, dtype=object),
+            },
+            meta_info={
+                "eos_token_id": batch.meta_info.get("eos_token_id", self.tokenizer.eos_token_id),
+                "min_pixels": self.config.data.min_pixels,
+                "max_pixels": self.config.data.max_pixels,
+                "video_fps": self.config.data.video_fps,
+                "temperature": 0.0,
+                "n": 1,
+            },
+        )
+
+        try:
+            cf_gen_batch, cf_pad_size = pad_dataproto_to_divisor(cf_gen_batch, self.actor_rollout_ref_wg.world_size)
+            cf_output = self.actor_rollout_ref_wg.generate_sequences(cf_gen_batch)
+            cf_output = unpad_dataproto(cf_output, pad_size=cf_pad_size)
+
+            cf_resp_ids = cf_output.batch["responses"]
+            cf_resp_mask = cf_output.batch["response_mask"]
+            cf_resp_lens = torch.sum(cf_resp_mask, dim=-1)
+
+            uid_to_cf_text: dict[str, str] = {}
+            for i, uid in enumerate(cf_uids_in_batch):
+                rlen = int(cf_resp_lens[i].item())
+                uid_to_cf_text[uid] = self.tokenizer.decode(cf_resp_ids[i][:rlen], skip_special_tokens=True)
+        except Exception as e:
+            print(f"Warning: CF rollout failed: {e}")
+            uid_to_cf_text = {}
+
+        cf_responses = np.empty(batch_size, dtype=object)
+        for i in range(batch_size):
+            uid = uids[i]
+            cf_responses[i] = uid_to_cf_text.get(uid, "")
+        batch.non_tensor_batch["cf_response"] = cf_responses
+
     def fit(self):
         """
         The training loop of PPO.
@@ -591,6 +712,9 @@ class RayPPOTrainer:
                 with timer("gen", timing_raw):
                     self.actor_rollout_ref_wg.prepare_rollout_engine()
                     batch = self._make_batch_data(metrics=metrics)
+                    if self.config.algorithm.cf_rollout:
+                        with timer("cf_gen", timing_raw):
+                            self._run_cf_rollout(batch)
                     self.actor_rollout_ref_wg.release_rollout_engine()
 
                 # balance the number of valid tokens on each dp rank.
