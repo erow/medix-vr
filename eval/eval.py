@@ -6,6 +6,7 @@ import os
 import json
 import concurrent.futures
 import pandas as pd
+import traceback
 from utils import *
 
 def main():
@@ -14,19 +15,25 @@ def main():
     parser.add_argument('--config', type=str, default='tasks.yaml', help='Path to the dataset configuration YAML file')
     parser.add_argument('--output_dir', type=str, default='results', help='Directory to save evaluation results')
     parser.add_argument('--num_workers', type=int, default=1, help='Number of workers for parallel processing')
-    parser.add_argument('--generate', type=bool, default=False, help='Generate responses for the given tasks')
-    parser.add_argument('--evaluate', type=bool, default=False, help='Evaluate the generated responses')
-    parser.add_argument('--score', type=bool, default=False, help='Calculate scores for the evaluation results')
+    parser.add_argument('--generate', action='store_true', default=False, help='Generate responses for the given tasks')
+    parser.add_argument('--evaluate', action='store_true', default=False, help='Evaluate the generated responses')
+    parser.add_argument('--score', action='store_true', default=False, help='Calculate scores for the evaluation results')
     parser.add_argument('--model', type=str, default='MBZUAI/MediX-R1-8B', help='Model name for generation')
     parser.add_argument('--eval_model', type=str, default='Qwen/Qwen3-14B', help='Model name for evaluation')
     parser.add_argument('--tensor_parallel_size', type=str, default=1, help='Tensor parallel size for vllm server')
-    parser.add_argument('--judge_server', type=str, default='local', choices=['local', 'openrouter'], help='Judge model server: local (vLLM) or openrouter')
+    parser.add_argument('--judge_server', type=str, default='local', help='Judge model server: local (vLLM), openrouter, or an arbitrary base URL (e.g. http://host:port/v1)')
+    parser.add_argument(
+        '--no-thinking',
+        action='store_true',
+        help='Disable model thinking (Qwen-style): set chat_template enable_thinking=false and do not append <redacted_thinking> to the prompt (overrides FORCE_THINK).',
+    )
     args = parser.parse_args()
+
+    enable_thinking = not args.no_thinking
 
     # Validate OpenRouter API key upfront
     if args.judge_server == 'openrouter' and not os.getenv('OPENROUTER_API_KEY'):
-        print("Error: --judge_server is set to 'openrouter' but OPENROUTER_API_KEY is not set.")
-        print("Set it before running:")
+        print("Error: --judge_server openrouter requires OPENROUTER_API_KEY to be set.")
         print("  export OPENROUTER_API_KEY=your_openrouter_key")
         sys.exit(1)
 
@@ -72,13 +79,16 @@ def main():
     # Set up output paths
     model_name = args.model
     model_name_underscored = convert_to_underscored(model_name)
+    eval_model_underscored = convert_to_underscored(args.eval_model)
     os.makedirs(os.path.join(args.output_dir, model_name_underscored), exist_ok=True)
     output_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}.jsonl")
-    eval_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}_eval.jsonl")
+    eval_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}_eval.jsonl")
 
     print(f"Model: {model_name}")
+    print(f"Generation thinking enabled: {enable_thinking}")
     print(f"Selected datasets: {datasets_to_load}")
     print(f"Results will be saved to: {output_file}")
+    print(f"Evaluation file: {eval_file}")
 
     candidate_server = False
     eval_server = False
@@ -86,6 +96,8 @@ def main():
     # --- Phase 1: Generate responses ---
     if args.generate:
         try:
+            if os.path.exists(output_file):
+                raise FileExistsError(f"File {output_file} already exists. Skipping generation.")
             # Load all datasets once to determine total expected count
             all_samples = []
             for dataset_name in datasets_to_load:
@@ -108,14 +120,21 @@ def main():
 
                 if args.num_workers <= 1:
                     for sample in tqdm(remaining):
-                        process_sample(sample, output_file, model_name)
+                        process_sample(sample, output_file, model_name, enable_thinking=enable_thinking)
                 else:
                     from functools import partial
-                    worker_func = partial(process_sample, output_file=output_file, model_name=model_name)
+                    worker_func = partial(
+                        process_sample,
+                        output_file=output_file,
+                        model_name=model_name,
+                        enable_thinking=enable_thinking,
+                    )
                     with concurrent.futures.ProcessPoolExecutor(max_workers=args.num_workers) as executor:
-                        futures = [executor.submit(worker_func, sample) for sample in remaining]
-                        for _ in tqdm(concurrent.futures.as_completed(futures), total=len(futures)):
-                            pass
+                        futures = {executor.submit(worker_func, sample): sample["id"] for sample in remaining}
+                        for fut in tqdm(concurrent.futures.as_completed(list(futures.keys())), total=len(futures)):
+                            sid = futures.get(fut)
+                            fut.result()
+                            
 
                 # Re-check completeness after this pass
                 completed_count = len(load_completed_ids(output_file))
@@ -124,7 +143,10 @@ def main():
                     break
                 else:
                     print(f"Generated {completed_count}/{total_expected} samples. Retrying missing ones...")
-
+        
+        except FileExistsError as e:
+            print(f"File {output_file} already exists. Skipping generation.")
+            
         finally:
             if candidate_server:
                 kill_server_process(candidate_server)
@@ -136,20 +158,19 @@ def main():
             print(f"Evaluating results using model: {eval_model}")
             all_responses = load_jsonl(output_file)
             total_expected = len(all_responses)
-
             while True:
+                # Start vLLM server for local judge model (skipped when using OpenRouter)
+                if not eval_server and args.judge_server == 'local':
+                    eval_server = start_vllm_server(args.eval_model, args.tensor_parallel_size)
+                    
                 evaluated_ids = load_completed_ids(eval_file)
                 remaining = [s for s in all_responses if s["id"] not in evaluated_ids]
 
                 if not remaining:
                     print(f"All {total_expected} responses evaluated.")
                     break
-
+                
                 print(f"Evaluating {len(remaining)}/{total_expected} responses using {args.num_workers} workers...")
-
-                # Start vLLM server for local judge model (skipped when using OpenRouter)
-                if not eval_server and args.judge_server == 'local':
-                    eval_server = start_vllm_server(eval_model, args.tensor_parallel_size)
 
                 if args.num_workers <= 1:
                     for sample in tqdm(remaining):
@@ -158,9 +179,10 @@ def main():
                     from functools import partial
                     eval_worker_func = partial(process_evaluation, eval_file=eval_file, model_name=eval_model, judge_server=args.judge_server)
                     with concurrent.futures.ProcessPoolExecutor(max_workers=args.num_workers) as executor:
-                        futures = [executor.submit(eval_worker_func, sample) for sample in remaining]
-                        for _ in tqdm(concurrent.futures.as_completed(futures), total=len(futures)):
-                            pass
+                        futures = {executor.submit(eval_worker_func, sample): sample["id"] for sample in remaining}
+                        for fut in tqdm(concurrent.futures.as_completed(list(futures.keys())), total=len(futures)):
+                            fut.result()
+                            
 
                 # Re-check completeness after this pass
                 completed_count = len(load_completed_ids(eval_file))
@@ -171,7 +193,7 @@ def main():
                     print(f"Evaluated {completed_count}/{total_expected} responses. Retrying missing ones...")
 
             print("\nEvaluation completed.")
-
+        
         finally:
             if eval_server:
                 kill_server_process(eval_server)
@@ -210,7 +232,8 @@ def main():
                 scores[task] = scores[task]['correct'] / (scores[task]['correct'] + scores[task]['incorrect'])
 
         # Build results table
-        score_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}_score.txt")
+        score_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}_score.txt")
+        print(f"Score file: {score_file}")
         data = {'Task': list(scores.keys()), 'Accuracy': list(scores.values())}
         df = pd.DataFrame(data)
         df['Accuracy (%)'] = df['Accuracy'].apply(lambda x: f"{x*100:.2f}%")
@@ -227,7 +250,7 @@ def main():
 
         with open(score_file, 'a') as f:
             f.write(f"Model: {model_name}\n\n")
-            f.write(df.to_string())
+            f.write(df.to_string()+"\n")
 
         print(f"\nResults saved to \033[1m{score_file}\033[0m\n")
 

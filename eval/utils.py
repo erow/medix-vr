@@ -176,46 +176,59 @@ def generate(sample, model_name):
             "content": [{"type": "text", "text": text}]
         })
 
-    completion = client.chat.completions.create(
+    req = dict(
         model=model_name,
         messages=messages,
         max_tokens=2048,
         temperature=0.0,
         top_p=1.0,
-        timeout=180
+        timeout=180,
     )
+    if not enable_thinking:
+        req["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+
+    completion = client.chat.completions.create(**req)
 
     return completion.choices[0].message.content
 
 
 def _create_eval_client(judge_server='local'):
     """Create an OpenAI-compatible client for the eval judge model.
-    Uses OpenRouter when judge_server='openrouter', otherwise uses local vLLM.
+    - 'local': local vLLM on localhost:8005
+    - 'openrouter': OpenRouter (reads OPENROUTER_BASE_URL / OPENROUTER_API_KEY from env)
+    - any other string: treated as a direct base URL (e.g. http://host:port/v1)
     """
-    if judge_server == 'openrouter':
-        api_key = os.getenv('OPENROUTER_API_KEY')
-        assert api_key, "OPENROUTER_API_KEY is not set. Export it before running:\n  export OPENROUTER_API_KEY=your_openrouter_key"
-        return OpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=api_key,
-        )
-    else:
+    if judge_server == 'local':
         return OpenAI(
             base_url="http://localhost:8005/v1/",
             api_key="DUMMY_KEY",
         )
+    elif judge_server == 'openrouter':
+        return OpenAI(
+            base_url=os.getenv('OPENROUTER_BASE_URL'),
+            api_key=os.getenv('OPENROUTER_API_KEY', 'DUMMY_KEY'),
+        )
+    else:
+        return OpenAI(
+            base_url=judge_server,
+            api_key=os.getenv('OPENAI_API_KEY', 'DUMMY_KEY'),
+        )
+        
 
 
 def _eval_completion(client, model_name, messages):
     """Request a completion from the eval judge model."""
-    return client.chat.completions.create(
+    response = client.chat.completions.create(
         model=model_name,
         messages=messages,
         temperature=0.0,
-        max_tokens=512,
+        max_tokens=10096,
         top_p=1.0,
         timeout=180
     )
+    msg = response.choices[0].message
+    content = msg.content or ""
+    return content
 
 
 def _run_eval_rounds(client, model_name, messages, num_rounds=3):
@@ -224,25 +237,27 @@ def _run_eval_rounds(client, model_name, messages, num_rounds=3):
     """
     scores = []
     for i in range(num_rounds):
-        completion = _eval_completion(client, model_name, messages)
-        out = completion.choices[0].message.content
-        messages.append({
-            "role": "assistant",
-            "content": [{"type": "text", "text": out}]
-        })
-        messages.append({
-            "role": "user",
-            "content": [{"type": "text", "text": "Please reevaluate and make sure your judgment is correct."}]
-        })
-        if '</think>' in out:
-            out = out.split('</think>')[-1].strip()
-        elif '</thinking>' in out:
-            out = out.split('</thinking>')[-1].strip()
-        start = out.find("{")
-        end = out.rfind("}") + 1
-        out = out[start:end]
-        out = json.loads(out)
-        scores.append(out['score'])
+        out = _eval_completion(client, model_name, messages)
+        if out:
+            messages.append({
+                "role": "assistant",
+                "content": [{"type": "text", "text": out}]
+            })
+            messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": "Please reevaluate and make sure your judgment is correct."}]
+            })
+            if '</think>' in out:
+                out = out.split('</think>')[-1].strip()
+            elif '</thinking>' in out:
+                out = out.split('</thinking>')[-1].strip()
+            start = out.find("{")
+            end = out.rfind("}") + 1
+            out = out[start:end]
+            out = json.loads(out)
+            scores.append(int(out['score']))
+        else:
+            pass
     return scores, out
 
 
@@ -335,14 +350,20 @@ Now, evaluate the following:
     if 'mimic' in sample["id"]:
         out['score'] = sum(scores) / len(scores)
     else:
-        out['score'] = 1 if scores.count(1) >= 2 else 0
+        # majority vote on binary 0/1 scores
+        if len(scores) ==3:
+            out['score'] = 1 if scores.count(1) >= 2 else 0
+        elif len(scores) == 0:
+            out['score'] = 0
+        else:
+            out['score'] = min(scores)
 
     return out
 
 
-def process_sample(sample, output_file, model_name):
+def process_sample(sample, output_file, model_name, enable_thinking=True):
     """Generate a response for a sample and append to the output JSONL file."""
-    response = generate(sample, model_name)
+    response = generate(sample, model_name, enable_thinking=enable_thinking)
     result = {
         "id": sample["id"],
         "question": sample["question"],
@@ -375,6 +396,27 @@ def process_evaluation(sample, eval_file, model_name, judge_server='local'):
     return result
 
 
+def _tiktoken_encodings_base_for_vllm():
+    """Local tiktoken files for gpt-oss / openai_harmony if Azure CDN is blocked on compute."""
+    if os.environ.get("TIKTOKEN_ENCODINGS_BASE"):
+        return os.environ["TIKTOKEN_ENCODINGS_BASE"]
+    user = os.environ.get("USER", "")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    candidates = []
+    scratch = os.environ.get("SCRATCH")
+    if scratch:
+        candidates.append(os.path.join(scratch, "MediX-R1", "tiktoken_encodings"))
+    if user:
+        candidates.append(os.path.join("/scratch/u6gd", user, "MediX-R1", "tiktoken_encodings"))
+    candidates.append(os.path.join(repo_root, "tiktoken_encodings"))
+    for cand in candidates:
+        if os.path.isfile(os.path.join(cand, "o200k_base.tiktoken")) and os.path.isfile(
+            os.path.join(cand, "cl100k_base.tiktoken")
+        ):
+            return cand
+    return None
+
+
 def start_vllm_server(model_name, tensor_parallel_size):
     """Start a vLLM server as a background process and block until it's ready."""
     cmd = [
@@ -395,10 +437,16 @@ def start_vllm_server(model_name, tensor_parallel_size):
     print(f"Check {log_file_path} for vLLM logs...")
     log_file = open(log_file_path, "w")
 
+    run_env = os.environ.copy()
+    ti = _tiktoken_encodings_base_for_vllm()
+    if ti:
+        run_env["TIKTOKEN_ENCODINGS_BASE"] = ti
+
     server_process = subprocess.Popen(
         cmd,
         stdout=log_file,
-        stderr=log_file
+        stderr=log_file,
+        env=run_env,
     )
 
     url = "http://localhost:8005/v1/models"
