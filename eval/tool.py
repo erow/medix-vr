@@ -43,9 +43,18 @@ def execute_tool(name: str, args: dict[str, Any], *, context: dict[str, Any] | N
         raise ValueError(f"Unknown tool: {name}")
     return _TOOL_REGISTRY[name]["func"](context=context or {}, **args)
 
-
+LARGER_SIDE_MAX_SIZE = 256
 def _image_to_data_url(image) -> str:
     buffer = io.BytesIO()
+    # rescale to make sure the larger side is no longer than 256
+    width, height = image.width, image.height
+    if width > height:
+        if width > LARGER_SIDE_MAX_SIZE:
+            image = image.resize((LARGER_SIDE_MAX_SIZE, height * LARGER_SIDE_MAX_SIZE // width))
+    else:
+        if height > LARGER_SIDE_MAX_SIZE:
+            image = image.resize((width * LARGER_SIDE_MAX_SIZE // height, LARGER_SIDE_MAX_SIZE))
+            
     image.save(buffer, format="JPEG")
     encoded = base64.b64encode(buffer.getvalue()).decode()
     return f"data:image/jpeg;base64,{encoded}"
@@ -55,8 +64,8 @@ def _bbox_to_pixels(bbox: list[float], *, width: int, height: int) -> tuple[int,
     x1, y1, x2, y2 = [float(x) for x in bbox]
     scale_hint = max(abs(x1), abs(y1), abs(x2), abs(y2))
     
-    x1, x2 = x1 * width / 1000, x2 * width / 1000
-    y1, y2 = y1 * height / 1000, y2 * height / 1000
+    # x1, x2 = x1 * width / 1000, x2 * width / 1000
+    # y1, y2 = y1 * height / 1000, y2 * height / 1000
 
     x1, x2 = sorted((round(x1), round(x2)))
     y1, y2 = sorted((round(y1), round(y2)))
@@ -75,7 +84,7 @@ def _bbox_to_pixels(bbox: list[float], *, width: int, height: int) -> tuple[int,
         "properties": {
             "bbox": {
                 "type": "array",
-                "description": "Bounding box [x1, y1, x2, y2]. Use normalized coordinates in [0, 1000]. x1 < x2, y1 < y2. x1, y1 is the top-left corner, x2, y2 is the bottom-right corner. 0<=x1,y1,x2,y2<=1000.",
+                "description": "Bounding box [x1, y1, x2, y2]. x1 < x2, y1 < y2. x1, y1 is the top-left corner, x2, y2 is the bottom-right corner. Use the crop_image tool to see the image if needed.",
                 "items": {"type": "number"},
                 "minItems": 4,
                 "maxItems": 4,
@@ -93,20 +102,22 @@ def crop_image(bbox: list[float], *, context: dict[str, Any]) -> dict[str, Any]:
 
     x1, y1, x2, y2 = _bbox_to_pixels(bbox, width=image.width, height=image.height)
     cropped = image.crop((x1, y1, x2, y2))
+    cropped_image_url = _image_to_data_url(cropped)
     result = {
         "status": "success",
         "bbox_input": bbox,
         "bbox_pixels": [x1, y1, x2, y2],
         "original_size": [image.width, image.height],
         "crop_size": [cropped.width, cropped.height],
-        "cropped_image_url": _image_to_data_url(cropped),
+        "cropped_image_url": cropped_image_url,
     }
     result["content"] = json.dumps(
         {
             "status": result["status"],
             "bbox_pixels": result["bbox_pixels"],
-            "original_size": result["original_size"],
             "crop_size": result["crop_size"],
+            "cropped_image": 
+                {"type": "image_url", "image_url": {"url": cropped_image_url}},
         },
         ensure_ascii=False,
     )

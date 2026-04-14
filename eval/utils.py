@@ -281,6 +281,8 @@ def _extract_tool_calls_from_model_message(message: Any) -> list[dict[str, Any]]
     """
     tool_calls = getattr(message, "tool_calls", None) or []
     out: list[dict[str, Any]] = []
+    
+    # openai-style tool calls
     if tool_calls:
         for tc in tool_calls:
             args_raw = getattr(tc.function, "arguments", None) or "{}"
@@ -297,6 +299,7 @@ def _extract_tool_calls_from_model_message(message: Any) -> list[dict[str, Any]]
             )
         return out
 
+    # qwen-style textual tool calls
     content = getattr(message, "content", None) or ""
     if isinstance(content, str) and "<tool_call>" in content:
         parsed = parse_tool_calls_from_text(content)
@@ -394,11 +397,11 @@ def generate(sample, model_name, enable_thinking=True, use_crop_tool=False, cand
     if not (use_crop_tool and image is not None):
         return message.content, messages
 
-    max_tool_rounds = 2
+    max_tool_rounds = 3
     for _ in range(max_tool_rounds):
-        extracted_calls = _extract_tool_calls_from_model_message(message)
-        if not extracted_calls:
+        if message.finish_reason=="stop":
             break
+        extracted_calls = _extract_tool_calls_from_model_message(message)
 
         messages.append(_assistant_message_from_completion(message))
 
@@ -696,7 +699,10 @@ def start_vllm_server(model_name, tensor_parallel_size):
         "--trust-remote-code",
         "--gpu-memory-utilization", "0.9",
         "--enable-chunked-prefill",
+        "--enable-auto-tool-choice",
     ]
+    if 'Qwen' in model_name:
+        cmd.append("--tool-call-parser=qwen3_coder")
 
     print(f"Starting VLLM server with model {model_name}...")
 

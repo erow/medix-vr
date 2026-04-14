@@ -42,6 +42,13 @@ The pipeline has three phases that can be run independently or together: **gener
 bash eval.sh
 ```
 
+or easy script on slurm
+
+```bash
+sbatch eval_slurm.sh Qwen/Qwen3.5-9B [options]
+```
+
+
 ### Running phases individually
 
 > **Note:** The examples below use `--num_workers 128`. Reduce this based on your machine's available CPU and memory (e.g. `--num_workers 8` for smaller machines).
@@ -89,6 +96,32 @@ python eval.py \
     --evaluate true
 ```
 
+**Alternative: Use an arbitrary OpenAI-compatible endpoint (no local vLLM / no GPU)**
+
+If you have access to an OpenAI-compatible API (self-hosted or managed) you can run both **generation** and **judge** remotely by setting:
+
+- `--candidate_server <base_url>` for generation
+- `--judge_server <base_url>` for evaluation
+
+Set your API key via `OPENAI_API_KEY` (recommended) or pass it as `--candidate_api_key` for generation.
+
+Example (VLM tasks with crop tool):
+
+```bash
+export OPENAI_API_KEY=your_key
+
+python eval.py \
+    --model Qwen/Qwen3.5-9B \
+    --tasks vlm \
+    --num_workers 32 \
+    --generate true \
+    --use_crop_tool \
+    --candidate_server http://host:port/v1 \
+    --evaluate true \
+    --eval_model Qwen/Qwen3.5-9B \
+    --judge_server http://host:port/v1
+```
+
 #### Step 3: Aggregate scores
 
 Computes per-task accuracy and prints a summary table. No GPU required.
@@ -124,9 +157,9 @@ Multiple tasks can be specified: `--tasks medqa slake_vqa pmc_vqa`
 ```
 results/
   <model_name>/
-    <model_name>.jsonl            # Generated responses
-    <model_name>_eval.jsonl       # Evaluation results
-    <model_name>_score.txt        # Final score table
+    <model_name><suffix>.jsonl            # Generated responses
+    <model_name>-<judge_model_name><suffix>_eval.jsonl       # Evaluation results
+    <model_name>-<judge_model_name><suffix>_score.txt        # Final score table
 ```
 
 ## CLI Reference
@@ -144,96 +177,9 @@ results/
 | `--generate` | `false` | Run response generation phase |
 | `--evaluate` | `false` | Run LLM judge evaluation phase |
 | `--score` | `false` | Run score aggregation phase |
-
----
-
-## Evaluating on MMMU-Medical
-
-MMMU-Medical evaluation uses the [MedEvalKit](https://github.com/alibaba-damo-academy/MedEvalKit) framework and is run separately from the main pipeline above.
-
-> **Note:** MedEvalKit has its own dependency versions that may conflict with the `medixr1_eval` environment. It is recommended to create a separate conda environment for it.
-
-### Step 1: Clone MedEvalKit
-
-```bash
-cd eval/
-git clone https://github.com/alibaba-damo-academy/MedEvalKit.git
-```
-
-### Step 2: Create a separate environment and install dependencies
-
-> **Note:** Before installing, comment out `av` and `flash_attn` in `MedEvalKit/requirements.txt` (they should already be commented out). These packages conflict with the vLLM installation and are not needed.
-
-```bash
-conda create -n medevalkit python=3.11 -y
-conda activate medevalkit
-pip install uv
-cd MedEvalKit
-uv pip install -r requirements.txt
-cd ..
-```
-
-### Step 3: Update vllm
-
-Update vllm to ensure support for newer models. Using version `0.16.0` is recommended for reproducibility, though latest versions should also work:
-
-```bash
-uv pip install vllm==0.16.0
-```
-
-### Step 4: Copy the Qwen3-VL model config
-
-MedEvalKit needs a model adapter to run Qwen3-VL. Copy the provided one into the cloned repo:
-
-```bash
-cp -r MedEvalKit_ModelFile/Qwen3_VL/ MedEvalKit/models/
-```
-
-### Step 5: Register Qwen3-VL in MedEvalKit
-
-Add the following code to `MedEvalKit/LLM.py` to register Qwen3-VL as an available model:
-
-```python
-@LLMRegistry.register("Qwen3-VL")
-class Qwen3_VL:
-    def __new__(cls, model_path: str, args: Any) -> Any:
-        from models.Qwen3_VL.Qwen3_VL_vllm import Qwen3_VL
-        return Qwen3_VL(model_path, args)
-```
-
-### Step 6: Run the evaluation
-
-Edit `eval_mmmu_med.sh` to set `MODEL_PATH` to your model checkpoint, then run:
-
-```bash
-bash eval_mmmu_med.sh
-```
-
-### MedEvalKit Output Structure
-
-Results are saved under the MedEvalKit `eval_results/` directory, organized by model and subject:
-
-```
-results/
-  <model_name>/
-    total_results.json                          # Overall scores
-    MMMU-Medical-val/
-      result.json                               # Aggregate result across subjects
-      Basic_Medical_Science/
-        output_sample.json                      # Raw model outputs
-        parsed_output.json                      # Parsed answers
-        result.json                             # Subject-level scores
-      Clinical_Medicine/
-        ...
-      Diagnostics_and_Laboratory_Medicine/
-        ...
-      Pharmacy/
-        ...
-      Public_Health/
-        ...
-```
-
----
+| `--use_crop_tool` | `false` | Use crop tool for VLM tasks |
+| `--no-thinking` | `false` | Disable model thinking (Qwen-style) |
+| `--suffix` | `''` | Suffix to add to the output file |
 
 ## Submitting Results
 
