@@ -6,12 +6,114 @@ import re
 from openai import OpenAI
 import base64
 import io
+import ast
+from typing import Any
 from filelock import FileLock
 import subprocess
 import time
 import psutil
 import os
 from PIL import Image
+try:
+    from tool import execute_tool, get_registered_tools
+except ImportError:
+    from eval.tool import execute_tool, get_registered_tools
+
+
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_TOOL_FUNCTION_RE = re.compile(
+    r"<function\s*=\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*>\s*(.*?)\s*</function>",
+    re.DOTALL | re.IGNORECASE,
+)
+_TOOL_PARAMETER_RE = re.compile(
+    r"<parameter\s*=\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*>\s*(.*?)\s*</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _parse_tool_param_value(raw: str) -> Any:
+    """Parse a tool parameter value emitted inside <parameter=...>...</parameter>.
+
+    Supports JSON literals (preferred) and falls back to Python literal_eval.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Fast-path JSON for lists/dicts/numbers/strings.
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    # Some models emit single quotes / Python-ish lists.
+    try:
+        return ast.literal_eval(s)
+    except Exception:
+        return s
+
+
+def parse_tool_calls_from_text(text: str) -> list[dict[str, Any]]:
+    """Extract tool calls from a model response.
+
+    Expected format (example):
+      <tool_call>
+        <function=crop_image>
+          <parameter=bbox>[0.2, 0.3, 0.8, 0.7]</parameter>
+          <parameter=bbox_format>normalized_0_1</parameter>
+        </function>
+      </tool_call>
+
+    Returns a list like:
+      [{"name": "crop_image", "arguments": {"bbox": [...], "bbox_format": "normalized_0_1"}}]
+    """
+    if not text:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for block_m in _TOOL_CALL_BLOCK_RE.finditer(text):
+        block = block_m.group(1) or ""
+        fn_m = _TOOL_FUNCTION_RE.search(block)
+        if not fn_m:
+            continue
+        tool_name = (fn_m.group(1) or "").strip()
+        fn_body = fn_m.group(2) or ""
+
+        args: dict[str, Any] = {}
+        for pm in _TOOL_PARAMETER_RE.finditer(fn_body):
+            key = (pm.group(1) or "").strip()
+            raw_val = pm.group(2) or ""
+            args[key] = _parse_tool_param_value(raw_val)
+
+        if tool_name:
+            calls.append({"name": tool_name, "arguments": args})
+    return calls
+
+
+def execute_tool_calls_from_text(text: str, *, context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Parse tool calls from text and execute them via eval/tool.py registry."""
+    out: list[dict[str, Any]] = []
+    for call in parse_tool_calls_from_text(text):
+        name = call.get("name")
+        args = call.get("arguments") or {}
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(args, dict):
+            args = {}
+        try:
+            result = execute_tool(name, args, context=context or {})
+            out.append({"name": name, "arguments": args, "result": result})
+        except Exception as e:
+            out.append(
+                {
+                    "name": name,
+                    "arguments": args,
+                    "result": {
+                        "status": "error",
+                        "error": str(e),
+                        "content": json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False),
+                    },
+                }
+            )
+    return out
 
 
 def load_jsonl(file_path):
@@ -142,15 +244,98 @@ def convert_to_underscored(model_name):
     return re.sub(r'[^a-zA-Z0-9]', '_', model_name)
 
 
-def generate(sample, model_name):
-    """Generate a model response for a single sample via the vLLM server."""
+def _image_to_data_url(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")
+    return f"data:image/jpeg;base64,{base64.b64encode(buffer.getvalue()).decode()}"
+
+
+def _assistant_message_from_completion(message):
+    assistant_message = {
+        "role": "assistant",
+        "content": message.content or "",
+    }
+    tool_calls = getattr(message, "tool_calls", None) or []
+    if tool_calls:
+        assistant_message["tool_calls"] = [
+            {
+                "id": tool_call.id,
+                "type": "function",
+                "function": {
+                    "name": tool_call.function.name,
+                    "arguments": tool_call.function.arguments,
+                },
+            }
+            for tool_call in tool_calls
+        ]
+    return assistant_message
+
+
+def _extract_tool_calls_from_model_message(message: Any) -> list[dict[str, Any]]:
+    """Extract tool calls from an OpenAI message object.
+
+    Supports:
+    - OpenAI-style structured tool calls: message.tool_calls
+    - Qwen-style textual tool calls embedded in message.content:
+      <tool_call><function=...>...</function></tool_call>
+    """
+    tool_calls = getattr(message, "tool_calls", None) or []
+    out: list[dict[str, Any]] = []
+    if tool_calls:
+        for tc in tool_calls:
+            args_raw = getattr(tc.function, "arguments", None) or "{}"
+            try:
+                args = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+            except Exception:
+                args = {}
+            out.append(
+                {
+                    "id": getattr(tc, "id", None) or f"local-toolcall-{len(out)}",
+                    "name": tc.function.name,
+                    "arguments": args if isinstance(args, dict) else {},
+                }
+            )
+        return out
+
+    content = getattr(message, "content", None) or ""
+    if isinstance(content, str) and "<tool_call>" in content:
+        parsed = parse_tool_calls_from_text(content)
+        for i, call in enumerate(parsed):
+            name = call.get("name")
+            args = call.get("arguments") or {}
+            if isinstance(name, str) and name:
+                out.append(
+                    {
+                        "id": f"local-toolcall-{i}",
+                        "name": name,
+                        "arguments": args if isinstance(args, dict) else {},
+                    }
+                )
+    return out
+
+
+def _create_candidate_client(candidate_server="local", candidate_api_key=None):
+    """Create an OpenAI-compatible client for candidate generation.
+    - 'local': local vLLM on localhost:8005
+    - any other string: treated as a direct base URL (e.g. http://host:port/v1)
+    """
+    if candidate_server == "local":
+        return OpenAI(
+            base_url="http://localhost:8005/v1/",
+            api_key="DUMMY_KEY",
+        )
+    return OpenAI(
+        base_url=candidate_server,
+        api_key=candidate_api_key or os.getenv("OPENAI_API_KEY", "DUMMY_KEY"),
+    )
+
+
+def generate(sample, model_name, enable_thinking=True, use_crop_tool=False, candidate_server="local", candidate_api_key=None):
+    """Generate a model response for a single sample via an OpenAI-compatible endpoint."""
     image = sample.get("image")
     question = sample.get("question")
 
-    client = OpenAI(
-        base_url="http://localhost:8005/v1/",
-        api_key="DUMMY_KEY",
-    )
+    client = _create_candidate_client(candidate_server=candidate_server, candidate_api_key=candidate_api_key)
 
     messages = [{"role": "system", "content": [{"type": "text", "text": os.getenv("SYSTEM_PROMPT")}]}] if os.getenv("SYSTEM_PROMPT", None) is not None else []
 
@@ -164,10 +349,21 @@ def generate(sample, model_name):
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:image/jpeg;base64,{base64.b64encode(io.BytesIO(image.save(buf := io.BytesIO(), format='JPEG') or buf.getvalue()).getvalue()).decode()}"
+                        "url": _image_to_data_url(image)
                     }
                 },
-                {"type": "text", "text": text}
+                {
+                    "type": "text",
+                    "text": (
+                        text
+                        + (
+                            "\n\nYou may call the crop_image tool if you need a closer look at a localized image region before answering. "
+                            "Use bbox [x1, y1, x2, y2] and prefer normalized_0_1 coordinates."
+                            if use_crop_tool
+                            else ""
+                        )
+                    ),
+                },
             ]
         })
     else:
@@ -186,10 +382,54 @@ def generate(sample, model_name):
     )
     if not enable_thinking:
         req["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    if use_crop_tool and image is not None:
+        req["tools"] = get_registered_tools()
+        req["tool_choice"] = "auto"
+        req["parallel_tool_calls"] = False
 
+    
     completion = client.chat.completions.create(**req)
+    message = completion.choices[0].message
 
-    return completion.choices[0].message.content
+    if not (use_crop_tool and image is not None):
+        return message.content, messages
+
+    max_tool_rounds = 2
+    for _ in range(max_tool_rounds):
+        extracted_calls = _extract_tool_calls_from_model_message(message)
+        if not extracted_calls:
+            break
+
+        messages.append(_assistant_message_from_completion(message))
+
+        for tool_call in extracted_calls:
+            try:
+                tool_name = tool_call["name"]
+                args = tool_call.get("arguments") or {}
+                if not isinstance(args, dict):
+                    args = {}
+                tool_result = execute_tool(tool_name, args, context={"image": image})
+            except Exception as e:
+                tool_result = {
+                    "content": json.dumps(
+                        {
+                            "status": "error",
+                            "error": str(e),
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call["id"],
+                "content": tool_result["content"],
+            })
+
+        completion = client.chat.completions.create(**req)
+        message = completion.choices[0].message
+
+    return message.content, messages
 
 
 def _create_eval_client(judge_server='local'):
@@ -361,16 +601,36 @@ Now, evaluate the following:
     return out
 
 
-def process_sample(sample, output_file, model_name, enable_thinking=True):
+def process_sample(sample, output_file, model_name, enable_thinking=True, use_crop_tool=False, candidate_server="local", candidate_api_key=None):
     """Generate a response for a sample and append to the output JSONL file."""
-    response = generate(sample, model_name, enable_thinking=enable_thinking)
+    try:
+        response, messages = generate(
+            sample,
+            model_name,
+            enable_thinking=enable_thinking,
+            use_crop_tool=use_crop_tool,
+            candidate_server=candidate_server,
+            candidate_api_key=candidate_api_key,
+        )
+        # extract tool calls from messages
+        tool_calls = []
+        for message in messages:
+            if message['role'] == 'tool':
+                tool_calls.append(json.loads(message['content']))
+    except Exception as e:
+        # Must not raise in multiprocessing workers (some exception types are not picklable).
+        print(f"Generation error: {e}")
+        raise Exception(f"Generation error: {e}")
     result = {
         "id": sample["id"],
         "question": sample["question"],
         "answer": sample["answer"],
         "response": response,
         "answer_idx": sample.get("answer_idx"),
+        "tool_calls": tool_calls,
     }
+    
+            
 
     lock_file = f"{output_file}.lock"
     with FileLock(lock_file):
@@ -382,7 +642,11 @@ def process_sample(sample, output_file, model_name, enable_thinking=True):
 
 def process_evaluation(sample, eval_file, model_name, judge_server='local'):
     """Evaluate a sample's response and append to the eval JSONL file."""
-    evaluation_result = evaluate(sample, model_name, judge_server)
+    try:
+        evaluation_result = evaluate(sample, model_name, judge_server)
+    except Exception as e:
+        # Must not raise in multiprocessing workers (some exception types are not picklable).
+        evaluation_result = {"score": 0, "error": f"{type(e).__name__}: {e}"}
 
     sample['answer_idx'] = sample.get("answer_idx")
     sample['evaluation'] = evaluation_result
@@ -419,14 +683,18 @@ def _tiktoken_encodings_base_for_vllm():
 
 def start_vllm_server(model_name, tensor_parallel_size):
     """Start a vLLM server as a background process and block until it's ready."""
+    vllm_bin = os.environ.get(
+        "VLLM_BIN",
+        "/lus/lfs1aip2/projects/u6gd/runtime/miniforge3/envs/medix-r1/bin/vllm",
+    )
     cmd = [
-        "vllm", "serve", model_name,
+        vllm_bin, "serve", model_name,
         "--tensor-parallel-size", tensor_parallel_size,
-        "--max-model-len", "512000",
+        "--max-model-len", "10000",
         "--max-num-seqs", "256",
         "--port", "8005",
         "--trust-remote-code",
-        "--gpu-memory-utilization", "0.95",
+        "--gpu-memory-utilization", "0.9",
         "--enable-chunked-prefill",
     ]
 

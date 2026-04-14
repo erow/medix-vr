@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=medix-eval
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:2
+#SBATCH --gres=gpu:4
 #SBATCH --time=24:00:00
 #SBATCH --exclusive
 #SBATCH --error=slurm/%x.%j.err
@@ -13,18 +13,13 @@
 # Usage (recommended: submit from this directory so Slurm .out/.err and relative results/ match eval/):
 #   cd /path/to/MediX-R1/eval
 #   sbatch eval_slurm.sh <model_path>
-#
-# From the repo root, pin the job cwd so logs and results still go under eval/:
-#   sbatch --chdir=/path/to/MediX-R1/eval /path/to/MediX-R1/eval/eval_slurm.sh <model_path>
+#   sbatch eval_slurm.sh Qwen/Qwen3.5-9B --no-thinking --suffix "_no_think"
 #
 # model_path: Hugging Face repo id (e.g. MBZUAI/MediX-R1-8B) or local checkpoint directory.
 #
-# If your site does not forward argv to the batch script, set MODEL_PATH and call with no args:
-#   MODEL_PATH=/path/to/checkpoint sbatch eval_slurm.sh
-#
 # Optional env (same semantics as eval.sh):
 #   OPENROUTER_API_KEY  If set with JUDGE_SERVER=openrouter, use OpenRouter for the judge.
-#   JUDGE_SERVER       local (default) | openrouter
+#   JUDGE_SERVER       local (default) | openrouter | http://host:port/v1
 #   NUM_WORKERS        Parallel workers (default: 128)
 
 set -euo pipefail
@@ -49,7 +44,7 @@ if ! SCRIPT_DIR="$(resolve_eval_dir)"; then
 fi
 cd "$SCRIPT_DIR"
 
-MODEL="${1:-${MODEL_PATH:-}}"
+MODEL="${1:? <model_path> is required}"
 if [[ -z "${MODEL}" ]]; then
   echo "Usage: sbatch eval_slurm.sh <model_path>" >&2
   echo "  or:  MODEL_PATH=<model_path> sbatch eval_slurm.sh" >&2
@@ -63,11 +58,13 @@ if [[ -f .env ]]; then
   export PHYSIONET_PWD
 fi
 
+CONDA_ENV=${CONDA_ENV:-"medix-r1"}
+
 module load cuda/12.6
 module load gcc-native/12.3
 # shellcheck source=/dev/null
 source /lus/lfs1aip2/projects/u6gd/runtime/miniforge3/bin/activate \
-  /lus/lfs1aip2/projects/u6gd/runtime/miniforge3/envs/medix-r1
+  $CONDA_ENV
 
 export PYTHONUNBUFFERED=1
 export HF_HUB_READ_TIMEOUT=600
@@ -80,17 +77,21 @@ export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 
 JUDGE_SERVER="${JUDGE_SERVER:-local}"
 NUM_WORKERS="${NUM_WORKERS:-128}"
+EVAL_MODEL="${EVAL_MODEL:-Qwen/Qwen3-14B}"
 
 set -x
-python eval.py \
+srun python eval.py \
   --model "${MODEL}" \
   --tasks all \
   --num_workers "${NUM_WORKERS}" \
-  --generate true \
-  --evaluate true \
-  --score true \
+  --generate  \
+  --evaluate  \
+  --score  \
+  --eval_model "${EVAL_MODEL}" \
   --tensor_parallel_size ${SLURM_GPUS_PER_NODE} \
-  --judge_server "${JUDGE_SERVER}"
+  --judge_server "${JUDGE_SERVER}" \
+  ${@:2}
+  
 
 status=$?
 set +x

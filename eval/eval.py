@@ -21,12 +21,31 @@ def main():
     parser.add_argument('--model', type=str, default='MBZUAI/MediX-R1-8B', help='Model name for generation')
     parser.add_argument('--eval_model', type=str, default='Qwen/Qwen3-14B', help='Model name for evaluation')
     parser.add_argument('--tensor_parallel_size', type=str, default=1, help='Tensor parallel size for vllm server')
+    parser.add_argument(
+        '--candidate_server',
+        type=str,
+        default='local',
+        help='Candidate model server for generation: local (vLLM), or an arbitrary base URL (e.g. http://host:port/v1)',
+    )
+    parser.add_argument(
+        '--candidate_api_key',
+        type=str,
+        default=None,
+        help='API key for candidate_server when using a remote OpenAI-compatible endpoint (recommended: set OPENAI_API_KEY env instead).',
+    )
     parser.add_argument('--judge_server', type=str, default='local', help='Judge model server: local (vLLM), openrouter, or an arbitrary base URL (e.g. http://host:port/v1)')
     parser.add_argument(
         '--no-thinking',
         action='store_true',
         help='Disable model thinking (Qwen-style): set chat_template enable_thinking=false and do not append <redacted_thinking> to the prompt (overrides FORCE_THINK).',
     )
+    parser.add_argument(
+        '--use_crop_tool',
+        action='store_true',
+        default=False,
+        help='Enable function calling for a crop_image tool during generation.',
+    )
+    parser.add_argument('--suffix', type=str, default='', help='Suffix to add to the output file')
     args = parser.parse_args()
 
     enable_thinking = not args.no_thinking
@@ -81,11 +100,12 @@ def main():
     model_name_underscored = convert_to_underscored(model_name)
     eval_model_underscored = convert_to_underscored(args.eval_model)
     os.makedirs(os.path.join(args.output_dir, model_name_underscored), exist_ok=True)
-    output_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}.jsonl")
-    eval_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}_eval.jsonl")
+    output_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}{args.suffix}.jsonl")
+    eval_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}{args.suffix}_eval.jsonl")
 
     print(f"Model: {model_name}")
     print(f"Generation thinking enabled: {enable_thinking}")
+    print(f"Crop tool enabled: {args.use_crop_tool}")
     print(f"Selected datasets: {datasets_to_load}")
     print(f"Results will be saved to: {output_file}")
     print(f"Evaluation file: {eval_file}")
@@ -115,12 +135,21 @@ def main():
 
                 print(f"Generating responses for {len(remaining)}/{total_expected} samples using {args.num_workers} workers...")
 
-                if not candidate_server:
-                    candidate_server = start_vllm_server(model_name, args.tensor_parallel_size)
+                if args.candidate_server == 'local':
+                    if not candidate_server:
+                        candidate_server = start_vllm_server(model_name, args.tensor_parallel_size)
 
                 if args.num_workers <= 1:
                     for sample in tqdm(remaining):
-                        process_sample(sample, output_file, model_name, enable_thinking=enable_thinking)
+                        process_sample(
+                            sample,
+                            output_file,
+                            model_name,
+                            enable_thinking=enable_thinking,
+                            use_crop_tool=args.use_crop_tool,
+                            candidate_server=args.candidate_server,
+                            candidate_api_key=args.candidate_api_key,
+                        )
                 else:
                     from functools import partial
                     worker_func = partial(
@@ -128,6 +157,9 @@ def main():
                         output_file=output_file,
                         model_name=model_name,
                         enable_thinking=enable_thinking,
+                        use_crop_tool=args.use_crop_tool,
+                        candidate_server=args.candidate_server,
+                        candidate_api_key=args.candidate_api_key,
                     )
                     with concurrent.futures.ProcessPoolExecutor(max_workers=args.num_workers) as executor:
                         futures = {executor.submit(worker_func, sample): sample["id"] for sample in remaining}
@@ -148,7 +180,7 @@ def main():
             print(f"File {output_file} already exists. Skipping generation.")
             
         finally:
-            if candidate_server:
+            if candidate_server and args.candidate_server == 'local':
                 kill_server_process(candidate_server)
 
     # --- Phase 2: Evaluate responses with LLM judge ---
@@ -232,7 +264,7 @@ def main():
                 scores[task] = scores[task]['correct'] / (scores[task]['correct'] + scores[task]['incorrect'])
 
         # Build results table
-        score_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}_score.txt")
+        score_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}-{eval_model_underscored}{args.suffix}_score.txt")
         print(f"Score file: {score_file}")
         data = {'Task': list(scores.keys()), 'Accuracy': list(scores.values())}
         df = pd.DataFrame(data)
