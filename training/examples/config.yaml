@@ -19,6 +19,9 @@ data:
   min_pixels: 262144
   max_pixels: 4194304
   filter_overlong_prompts: true
+  # Qwen3.5 chat templates: false disables model "thinking" channel in the assistant prefix.
+  apply_chat_template_kwargs:
+    enable_thinking: false
 
 algorithm:
   adv_estimator: grpo

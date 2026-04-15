@@ -38,6 +38,7 @@ def main():
         '--no-thinking',
         action='store_true',
         help='Disable model thinking (Qwen-style): set chat_template enable_thinking=false and do not append <redacted_thinking> to the prompt (overrides FORCE_THINK).',
+        default=False,
     )
     parser.add_argument(
         '--use_crop_tool',

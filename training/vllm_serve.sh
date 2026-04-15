@@ -46,10 +46,11 @@
 #       "messages": [{"role": "user", "content": "Hello!"}]
 #     }'
 
-MODEL="Qwen/Qwen3-4B-Instruct-2507"
+# Accept model as first positional argument, fall back to default.
+MODEL="${1:-Qwen/Qwen3-4B-Instruct-2507}"
 PORT=8085
 MAX_LEN=20096
-GPU_MEM_UTIL=0.2
+GPU_MEM_UTIL=0.9
 
 # Background: set FOREGROUND=1 to stay attached to the terminal.
 VLLM_LOG="${VLLM_LOG:-/tmp/vllm_serve_${PORT}.log}"

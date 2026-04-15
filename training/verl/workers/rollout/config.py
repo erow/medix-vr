@@ -39,6 +39,11 @@ class RolloutConfig:
     disable_log_stats: bool = True
     disable_tqdm: bool = False
     val_override_config: dict[str, Any] = field(default_factory=dict)
+    # --- tool calling (MediX-VR) ---
+    enable_tools: bool = False
+    tool_max_rounds: int = 2
+    tool_call_max_tokens: int = 128
+    tool_names: Optional[list[str]] = None  # None -> all registered tools
     # below are auto keys
     prompt_length: int = field(default=-1, init=False)
     response_length: int = field(default=-1, init=False)

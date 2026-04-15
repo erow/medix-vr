@@ -1,10 +1,14 @@
-import re
+from __future__ import annotations
 
-from accelerate.utils.offload import json
-import requests
-from sentence_transformers import SentenceTransformer, util
+import concurrent.futures
 import os
+import re
+from typing import Any
+
+import torch
+from accelerate.utils.offload import json
 from openai import OpenAI
+from sentence_transformers import SentenceTransformer, util
 
 embed_model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", trust_remote_code=True)
 
@@ -14,7 +18,21 @@ ACCURACY_EMBED_WEIGHT = 0.375
 MODALITY_WEIGHT = 0.05
 
 # Symbols that indicate a garbage answer
-INVALID_SYMBOLS = ["__", ":", "?"]
+INVALID_SYMBOLS = ("__", ":", "?")
+
+def cut_thinking(response: str) -> str:
+    idx = response.find("</think>")
+    if idx == -1:
+        return response
+    return response[idx+len("</think>"):]
+
+_TAG_WS_RE = re.compile(r"\s*(<|>|/)\s*")
+_FORMAT_FULLMATCH = re.compile(
+    r"<thinking>.*?</thinking>\s*<answer>.*?</answer>", re.DOTALL
+)
+_ANSWER_BLOCK = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+
+EMBED_SIM_THRESHOLD = 0.8
 
 
 def format_reward(predict: str) -> float:
@@ -24,9 +42,7 @@ def format_reward(predict: str) -> float:
         return 0.0
 
     predict_new = predict[idx:].strip()
-    pattern = re.compile(r"<thinking>.*?</thinking>\s*<answer>.*?</answer>", re.DOTALL)
-    format_match = re.fullmatch(pattern, predict_new)
-    return 1.0 if format_match else 0.0
+    return 1.0 if _FORMAT_FULLMATCH.fullmatch(predict_new) else 0.0
 
 
 def create_prompt(predict: str, ground_truth: str) -> str:
@@ -99,14 +115,14 @@ def llm_answer_match(predict: str, ground_truth: str) -> float:
 
 def _extract_answer(predict: str, ground_truth: str) -> tuple[str, str]:
     """Extract the predicted answer from <answer> tags and clean up ground truth."""
-    content_match = re.search(r"<answer>(.*?)</answer>", predict, re.DOTALL)
+    content_match = _ANSWER_BLOCK.search(predict)
     given_answer = content_match.group(1).strip() if content_match else predict.strip()
     given_answer = given_answer.strip(".")
 
-    ground_truth = ground_truth.split(">", maxsplit=1)[1].strip()
-    ground_truth = ground_truth.strip(".")
+    gt_core = ground_truth.split(">", maxsplit=1)[1].strip()
+    gt_core = gt_core.strip(".")
 
-    return given_answer, ground_truth
+    return given_answer, gt_core
 
 
 def _is_invalid_answer(answer: str) -> bool:
@@ -132,18 +148,18 @@ def accuracy_reward_llm(predict: str, ground_truth: str) -> float:
         return 0.0
 
 
-def accuracy_reward_embed(predict: str, ground_truth: str, threshold: float = 0.8) -> float:
+def accuracy_reward_embed(predict: str, ground_truth: str, threshold: float = EMBED_SIM_THRESHOLD) -> float:
     """Score accuracy using embedding cosine similarity."""
     try:
-        given_answer, ground_truth = _extract_answer(predict, ground_truth)
+        given_answer, gt_core = _extract_answer(predict, ground_truth)
 
         if _is_invalid_answer(given_answer):
             return 0.0
 
-        if given_answer == ground_truth:
+        if given_answer == gt_core:
             return 1.0
 
-        embeddings = embed_model.encode([given_answer, ground_truth], convert_to_tensor=True)
+        embeddings = embed_model.encode([given_answer, gt_core], convert_to_tensor=True)
         similarity = util.pytorch_cos_sim(embeddings[0], embeddings[1]).item()
         return float(similarity >= threshold)
     except Exception:
@@ -162,34 +178,116 @@ def modality_reward(predict: str, ground_truth: str) -> float:
     return 1.0 if predict_modality.upper() == ground_truth_modality.upper() else 0.0
 
 
-def compute_score(reward_inputs: list[dict[str, str]], format_weight: float = 0.1) -> list[dict[str, float]]:
+def _llm_judge_batch(given_answers: list[str], gt_answers: list[str]) -> list[float]:
+    """Run LLM judges in parallel to hide HTTP latency."""
+    n = len(given_answers)
+    if n == 0:
+        return []
+
+    max_workers = int(os.getenv("MEDICAL_REWARD_LLM_MAX_WORKERS", "8"))
+    max_workers = max(1, min(max_workers, n))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(llm_answer_match, given_answers, gt_answers))
+
+
+def _embed_match_batch(
+    given_answers: list[str], gt_answers: list[str], threshold: float
+) -> list[float]:
+    """One encoder forward for many (pred, ref) pairs."""
+    if not given_answers:
+        return []
+    flat: list[str] = []
+    for g, t in zip(given_answers, gt_answers):
+        flat.append(g)
+        flat.append(t)
+    try:
+        emb = embed_model.encode(
+            flat, convert_to_tensor=True, show_progress_bar=False
+        )
+    except Exception:
+        out: list[float] = []
+        for g, t in zip(given_answers, gt_answers):
+            try:
+                e = embed_model.encode([g, t], convert_to_tensor=True)
+                s = util.pytorch_cos_sim(e[0], e[1]).item()
+                out.append(float(s >= threshold))
+            except Exception:
+                out.append(0.0)
+        return out
+    # Pairs are interleaved: [g0,t0,g1,t1,...]
+    a = emb[0::2]
+    b = emb[1::2]
+    sims = torch.nn.functional.cosine_similarity(a, b, dim=1)
+    return (sims >= threshold).float().tolist()
+
+
+def compute_score(
+    reward_inputs: list[dict[str, Any]], format_weight: float = 0.1
+) -> list[dict[str, float]]:
     if not isinstance(reward_inputs, list):
         raise ValueError("Please use `reward_type=batch` for math reward function.")
 
     content_weight = 1 - format_weight
-    scores = []
-    for reward_input in reward_inputs:
-        predict = re.sub(r"\s*(<|>|/)\s*", r"\1", reward_input["response"])
+    n = len(reward_inputs)
+    if n == 0:
+        return []
+
+    format_scores: list[float] = []
+    modality_scores: list[float] = []
+    # accuracy scores default; filled for rows that need model calls
+    llm_scores = [0.0] * n
+    embed_scores = [0.0] * n
+    infer_idx: list[int] = []
+    infer_givens: list[str] = []
+    infer_gts: list[str] = []
+
+    for i, reward_input in enumerate(reward_inputs):
+        response = cut_thinking(reward_input["response"])
+        predict = _TAG_WS_RE.sub(r"\1", response) # we cut the default think process in qwen3.5
         ground_truth = reward_input["ground_truth"]
 
-        format_score = format_reward(predict)
-        accuracy_score_llm = accuracy_reward_llm(predict, ground_truth)
-        accuracy_score_embed = accuracy_reward_embed(predict, ground_truth)
-        modality_score = modality_reward(predict, ground_truth)
+        format_scores.append(format_reward(predict))
+        modality_scores.append(modality_reward(predict, ground_truth))
 
+        try:
+            given_answer, gt_core = _extract_answer(predict, ground_truth)
+        except Exception:
+            continue
+
+        if _is_invalid_answer(given_answer):
+            continue
+
+        if given_answer == gt_core:
+            llm_scores[i] = 1.0
+            embed_scores[i] = 1.0
+            continue
+
+        infer_idx.append(i)
+        infer_givens.append(given_answer)
+        infer_gts.append(gt_core)
+
+    if infer_idx:
+        llm_parts = _llm_judge_batch(infer_givens, infer_gts)
+        embed_parts = _embed_match_batch(infer_givens, infer_gts, EMBED_SIM_THRESHOLD)
+        for j, i in enumerate(infer_idx):
+            llm_scores[i] = llm_parts[j]
+            embed_scores[i] = embed_parts[j]
+
+    scores: list[dict[str, float]] = []
+    for i in range(n):
         overall = (
-            content_weight * ACCURACY_LLM_WEIGHT * accuracy_score_llm
-            + content_weight * ACCURACY_EMBED_WEIGHT * accuracy_score_embed
-            + content_weight * MODALITY_WEIGHT * modality_score
-            + format_weight * format_score
+            content_weight * ACCURACY_LLM_WEIGHT * llm_scores[i]
+            + content_weight * ACCURACY_EMBED_WEIGHT * embed_scores[i]
+            + content_weight * MODALITY_WEIGHT * modality_scores[i]
+            + format_weight * format_scores[i]
         )
-
         scores.append({
             "overall": overall,
-            "format": format_score,
-            "accuracy_llm": accuracy_score_llm,
-            "accuracy_embed": accuracy_score_embed,
-            "modality": modality_score,
+            "format": format_scores[i],
+            "accuracy_llm": llm_scores[i],
+            "accuracy_embed": embed_scores[i],
+            "modality": modality_scores[i],
         })
 
     return scores

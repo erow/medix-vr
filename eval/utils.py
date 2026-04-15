@@ -399,7 +399,7 @@ def generate(sample, model_name, enable_thinking=True, use_crop_tool=False, cand
 
     max_tool_rounds = 3
     for _ in range(max_tool_rounds):
-        if message.finish_reason=="stop":
+        if completion.choices[0].finish_reason=="stop":
             break
         extracted_calls = _extract_tool_calls_from_model_message(message)
 
@@ -618,8 +618,9 @@ def process_sample(sample, output_file, model_name, enable_thinking=True, use_cr
         # extract tool calls from messages
         tool_calls = []
         for message in messages:
+            remove_image_url(message)
             if message['role'] == 'tool':
-                tool_calls.append(json.loads(message['content']))
+                tool_calls.append(message['content'])
     except Exception as e:
         # Must not raise in multiprocessing workers (some exception types are not picklable).
         print(f"Generation error: {e}")
@@ -642,7 +643,18 @@ def process_sample(sample, output_file, model_name, enable_thinking=True, use_cr
 
     return result
 
-
+def remove_image_url(obj_d):
+        if isinstance(obj_d, dict):
+            if "type" in obj_d and obj_d["type"] == "image_url":
+                obj_d["image_url"] = "hidden"
+            else:
+                for k, v in obj_d.items():
+                    obj_d[k] = remove_image_url(v)
+        elif isinstance(obj_d, list):
+            [remove_image_url(v) for v in obj_d]
+            
+        return obj_d
+    
 def process_evaluation(sample, eval_file, model_name, judge_server='local'):
     """Evaluate a sample's response and append to the eval JSONL file."""
     try:

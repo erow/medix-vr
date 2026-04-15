@@ -17,7 +17,7 @@ PPO config
 
 import os
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from ..utils.py_functional import get_abs_path
 from ..workers.config import WorkerConfig
@@ -55,6 +55,8 @@ class DataConfig:
     max_pixels: Optional[int] = 4194304
     filter_overlong_prompts: bool = True
     filter_overlong_prompts_workers: int = 16
+    # Passed to tokenizer/processor `apply_chat_template` (e.g. Qwen3.5 `enable_thinking`).
+    apply_chat_template_kwargs: dict[str, Any] = field(default_factory=lambda: {"enable_thinking": False})
 
     def post_init(self):
         self.image_dir = get_abs_path(self.image_dir, prompt="Image directory")

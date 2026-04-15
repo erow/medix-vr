@@ -716,6 +716,7 @@ class RayPPOTrainer:
                         with timer("cf_gen", timing_raw):
                             self._run_cf_rollout(batch)
                     self.actor_rollout_ref_wg.release_rollout_engine()
+                    print("Generated finished")
 
                 # balance the number of valid tokens on each dp rank.
                 # NOTE: this breaks the order of data inside the batch.
@@ -725,10 +726,9 @@ class RayPPOTrainer:
                 # compute global valid tokens
                 batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
-                # compute reward
+                # compute reward (async); result is waited on later so old/ref/values overlap worker compute
                 if "token_level_scores" not in batch.batch:
-                    with timer("reward", timing_raw):
-                        reward_ref = self.reward_fn.compute_reward.remote(batch)
+                    reward_ref = self.reward_fn.compute_reward.remote(batch)
 
                 # recompute old_log_probs
                 with timer("old", timing_raw):
@@ -746,15 +746,17 @@ class RayPPOTrainer:
                     with timer("values", timing_raw):
                         values = self.critic_wg.compute_values(batch)
                         batch = batch.union(values)
+                        print("Computed values finished")
 
-                with timer("adv", timing_raw):
-                    if "token_level_scores" not in batch.batch:
-                        # get token level scores asynchronously
+                if "token_level_scores" not in batch.batch:
+                    with timer("reward", timing_raw):
                         reward_tensor, reward_metrics = ray.get(reward_ref)
                         batch.batch["token_level_scores"] = reward_tensor
                         reward_metrics = {f"reward/{k}": v for k, v in reduce_metrics(reward_metrics).items()}
                         metrics.update(reward_metrics)
+                        print("Computed reward finished")
 
+                with timer("adv", timing_raw):
                     # apply kl penalty if available
                     if not self.config.algorithm.use_kl_loss and self.use_reference_policy:
                         # apply kl penalty to reward
@@ -770,12 +772,13 @@ class RayPPOTrainer:
                         gamma=self.config.algorithm.gamma,
                         lam=self.config.algorithm.lam,
                     )
+                    print("Computed advantages finished")
 
                 # update critic
                 if self.use_critic:
                     with timer("update_critic", timing_raw):
                         critic_output = self.critic_wg.update_critic(batch)
-
+                    print("Computed critic finished")
                     critic_metrics = reduce_metrics(critic_output.non_tensor_batch)
                     metrics.update(critic_metrics)
 
@@ -786,7 +789,7 @@ class RayPPOTrainer:
 
                     actor_metrics = reduce_metrics(actor_output.non_tensor_batch)
                     metrics.update(actor_metrics)
-
+                    print("Computed actor finished")
                 # validate
                 if (
                     self.val_reward_fn is not None
@@ -795,7 +798,7 @@ class RayPPOTrainer:
                 ):
                     with timer("validation", timing_raw):
                         val_metrics = self._validate()
-
+                    print("Computed validation finished")
                     metrics.update(val_metrics)
 
                 if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:

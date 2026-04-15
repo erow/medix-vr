@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import json
 from contextlib import contextmanager
 from dataclasses import fields
 from typing import Any, Optional, Union
@@ -26,6 +27,7 @@ from vllm import LLM, RequestOutput, SamplingParams
 from vllm.engine.arg_utils import EngineArgs
 
 from ...protocol import DataProto
+from ...tools.runner import parse_tool_calls, run_tool_call, data_url_to_image
 from ...utils import torch_functional as VF
 from ...utils.dataset import process_image, process_video
 from ...utils.torch_dtypes import PrecisionType
@@ -91,6 +93,7 @@ class vLLMRollout(BaseRollout):
         super().__init__()
         self.rank = int(os.getenv("RANK", "0"))
         self.config = config
+        self.tokenizer = tokenizer
         self.pad_token_id = tokenizer.pad_token_id
         self.use_tqdm = (self.rank == 0) and (not config.disable_tqdm)
         if config.tensor_parallel_size > torch.distributed.get_world_size():
@@ -145,6 +148,146 @@ class vLLMRollout(BaseRollout):
         print(f"Sampling params: {sampling_kwargs}.")
         self.sampling_params = SamplingParams(**sampling_kwargs)
 
+    def _build_prompt_tensors(
+        self,
+        raw_prompt_ids: list[list[int]],
+        *,
+        device: torch.device,
+        prompt_length: int,
+        position_channels: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        input_ids = VF.pad_2d_list_to_length(raw_prompt_ids, self.pad_token_id, max_length=prompt_length).to(device)
+        attention_mask = (input_ids != self.pad_token_id).to(dtype=torch.long)
+        text_pos = torch.clip(attention_mask.cumsum(dim=-1) - 1, min=0)
+        if position_channels <= 1:
+            position_ids = text_pos
+        else:
+            position_ids = text_pos.unsqueeze(1).expand(-1, position_channels, -1).contiguous()
+        return input_ids, attention_mask, position_ids
+
+    def _decode_response_texts(self, response_ids: torch.Tensor, response_mask: torch.Tensor) -> list[str]:
+        lens = torch.sum(response_mask, dim=-1).tolist()
+        out: list[str] = []
+        for i, rlen in enumerate(lens):
+            rid = response_ids[i][: int(rlen)].tolist()
+            out.append(self.tokenizer.decode(rid, skip_special_tokens=True))
+        return out
+
+    def _run_tool_loop_if_enabled(
+        self,
+        *,
+        raw_prompt_ids: list[list[int]],
+        multi_modal_data: Optional[np.ndarray],
+        min_pixels: int,
+        max_pixels: int,
+        video_fps: float,
+        eos_token_id: int,
+        device: torch.device,
+    ) -> tuple[list[list[int]], Optional[np.ndarray], dict[str, Any]]:
+        """
+        Iteratively let the model emit tool calls (as JSON) and execute them.
+
+        The continuation prompt is built purely from token ids, without touching
+        the (unchanged) Jinja templates.
+        """
+        if not self.config.enable_tools:
+            return raw_prompt_ids, multi_modal_data, {"tool_rounds": 0, "tool_calls": 0}
+
+        tool_rounds = 0
+        tool_calls_total = 0
+        mm = multi_modal_data
+
+        for _ in range(max(0, int(self.config.tool_max_rounds))):
+            tool_rounds += 1
+
+            vllm_inputs = []
+            if mm is not None:
+                for ids, mm_item in zip(raw_prompt_ids, mm):
+                    vllm_inputs.append(
+                        {
+                            "prompt_token_ids": list(ids),
+                            "multi_modal_data": _process_multi_modal_data(mm_item, min_pixels, max_pixels, video_fps),
+                        }
+                    )
+            else:
+                vllm_inputs = [{"prompt_token_ids": list(ids)} for ids in raw_prompt_ids]
+
+            with self.update_sampling_params(max_tokens=int(self.config.tool_call_max_tokens), n=1, temperature=0.2):
+                completions: list[RequestOutput] = self.inference_engine.generate(
+                    prompts=vllm_inputs, sampling_params=self.sampling_params, use_tqdm=False
+                )
+
+            # Build a minimal response tensor to decode tool call text.
+            resp_ids = [output.token_ids for completion in completions for output in completion.outputs]
+            resp_ids = VF.pad_2d_list_to_length(resp_ids, self.pad_token_id, max_length=self.config.response_length).to(
+                device
+            )
+            resp_mask = VF.get_response_mask(response_ids=resp_ids, eos_token_id=eos_token_id, dtype=torch.long)
+            resp_texts = self._decode_response_texts(resp_ids, resp_mask)
+
+            any_calls = False
+            new_raw_prompt_ids: list[list[int]] = []
+            new_mm_list: Optional[list[dict[str, Any]]] = [] if mm is not None else None
+
+            for i, text in enumerate(resp_texts):
+                calls = parse_tool_calls(text)
+                if not calls:
+                    new_raw_prompt_ids.append(raw_prompt_ids[i])
+                    if new_mm_list is not None:
+                        new_mm_list.append(dict(mm[i]))
+                    continue
+
+                any_calls = True
+                call = calls[0]  # deterministic: execute the first call only
+                tool_calls_total += 1
+
+                # Tool context: pass the first image only (MediX-VR uses single-image prompts).
+                tool_img = None
+                if mm is not None and isinstance(mm[i], dict) and "images" in mm[i] and mm[i]["images"]:
+                    try:
+                        tool_img = process_image(mm[i]["images"][0], min_pixels, max_pixels)
+                    except Exception:
+                        tool_img = None
+
+                try:
+                    tool_result = run_tool_call(call, image=tool_img)
+                except Exception as e:
+                    tool_result = {"status": "error", "error": str(e), "content": json.dumps({"status": "error"})}
+
+                tool_content = tool_result.get("content") or json.dumps(tool_result, ensure_ascii=False)
+                tool_call_text = text.strip()
+
+                appended_mm = dict(mm[i]) if mm is not None else {}
+                appended_text = "\n" + tool_call_text + "\n"
+
+                # If the tool returned an image, attach it as an additional <image>.
+                cropped_url = tool_result.get("cropped_image_url")
+                if isinstance(cropped_url, str) and cropped_url.startswith("data:image/"):
+                    try:
+                        crop_img = data_url_to_image(cropped_url)
+                        appended_mm.setdefault("images", [])
+                        appended_mm["images"] = list(appended_mm["images"]) + [crop_img]
+                        appended_text += "<image>\n"
+                    except Exception:
+                        pass
+
+                appended_text += f"<tool_result>{tool_content}</tool_result>\n"
+
+                append_ids = self.tokenizer.encode(appended_text, add_special_tokens=False)
+                new_raw_prompt_ids.append(list(raw_prompt_ids[i]) + list(append_ids))
+                if new_mm_list is not None:
+                    new_mm_list.append(appended_mm)
+
+            raw_prompt_ids = new_raw_prompt_ids
+            if new_mm_list is not None:
+                mm = np.array(new_mm_list, dtype=object)
+
+            if not any_calls:
+                tool_rounds -= 1
+                break
+
+        return raw_prompt_ids, mm, {"tool_rounds": tool_rounds, "tool_calls": tool_calls_total}
+
     @contextmanager
     def update_sampling_params(self, **kwargs):
         # update sampling params
@@ -184,6 +327,30 @@ class vLLMRollout(BaseRollout):
         batch_multi_modal_data = non_tensor_batch.pop("multi_modal_data", None)
         if batch_size != len(batch_raw_prompt_ids):
             raise RuntimeError("vllm sharding manager is not work properly.")
+
+        batch_raw_prompt_ids = [list(x) for x in batch_raw_prompt_ids]
+
+        # Optional tool-calling loop that augments prompt ids (and multimodal data) before the final rollout.
+        tool_metrics: dict[str, Any] = {"tool_rounds": 0, "tool_calls": 0}
+        batch_raw_prompt_ids, batch_multi_modal_data, tool_metrics = self._run_tool_loop_if_enabled(
+            raw_prompt_ids=batch_raw_prompt_ids,
+            multi_modal_data=batch_multi_modal_data,
+            min_pixels=prompts.meta_info["min_pixels"],
+            max_pixels=prompts.meta_info["max_pixels"],
+            video_fps=prompts.meta_info["video_fps"],
+            eos_token_id=eos_token_id,
+            device=input_ids.device,
+        )
+
+        # Rebuild padded prompt tensors from (possibly extended) raw ids.
+        position_channels = position_ids.size(1) if position_ids.ndim == 3 else 1
+        input_ids, attention_mask, position_ids = self._build_prompt_tensors(
+            batch_raw_prompt_ids,
+            device=input_ids.device,
+            prompt_length=self.config.prompt_length,
+            position_channels=position_channels,
+        )
+        batch_size = input_ids.size(0)
 
         if batch_multi_modal_data is not None:
             vllm_inputs = []
@@ -254,4 +421,7 @@ class vLLMRollout(BaseRollout):
         else:
             non_tensor_batch = {}
 
-        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch, meta_info=prompts.meta_info)
+        out = DataProto(batch=batch, non_tensor_batch=non_tensor_batch, meta_info=prompts.meta_info)
+        out.non_tensor_batch["tool_rounds"] = np.array([tool_metrics.get("tool_rounds", 0)] * batch_size)
+        out.non_tensor_batch["tool_calls"] = np.array([tool_metrics.get("tool_calls", 0)] * batch_size)
+        return out
